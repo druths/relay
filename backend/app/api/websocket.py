@@ -268,6 +268,8 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
                     elif msg_type == "leave_session":
                         _cancel_stt_tasks(stt_tasks)
                         task_still_running = active_task is not None and not active_task.done()
+                        logger.info("[WS] leave_session: session=%s turn_running=%s",
+                                    active_session_id, task_still_running)
                         if task_still_running:
                             # Signal task to stop sending to WS but finish in background
                             detach_event.set()
@@ -317,10 +319,16 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
                             })
 
                     elif msg_type == "resume_session":
-                        _cancel_stt_tasks(stt_tasks)
                         target_sid = uuid.UUID(data["payload"]["session_id"])
-                        # Detach any in-flight task (let agent finish in background)
                         task_running = active_task is not None and not active_task.done()
+                        if target_sid == active_session_id:
+                            # Already in it — the client is re-syncing (e.g. back
+                            # in the foreground). Leave the running turn and any
+                            # pending speech alone; just refresh what it shows.
+                            await _refresh_session(websocket, db, target_sid, task_running)
+                            continue
+                        _cancel_stt_tasks(stt_tasks)
+                        # Detach any in-flight task (let agent finish in background)
                         if task_running:
                             detach_event.set()
                             active_task = None
@@ -723,12 +731,12 @@ async def _handle_text(
 
         if not user_re_entered:
             await mark_session_unread(db, detached_session_id)
-
-        # Generate summary and set status to "paused"
-        try:
-            await pause_session(db, detached_session_id)
-        except Exception:
-            pass
+            # Generate summary and set status to "paused". Not when the
+            # user is back in the session: it's active, not paused.
+            try:
+                await pause_session(db, detached_session_id)
+            except Exception:
+                pass
 
         # Broadcast unread only if the user didn't re-enter
         if not user_re_entered:
@@ -739,11 +747,13 @@ async def _handle_text(
                     "has_unread": True,
                 },
             })
+        # Clients showing this session refresh it on this event to pick up
+        # the finished reply.
         await _broadcast_to_user(user_id, {
             "type": "session_status",
             "payload": {
                 "session_id": str(detached_session_id),
-                "status": "paused",
+                "status": "active" if user_re_entered else "paused",
             },
         })
 
@@ -985,6 +995,37 @@ async def _tts_for_text(
         })
     except Exception as exc:
         logger.warning("TTS for text failed (speaker=%s): %s", speaker_name, exc)
+
+
+async def _refresh_session(
+    websocket: WebSocket, db, session_id: uuid.UUID, turn_running: bool,
+) -> None:
+    """Resend a session's state to a client that is already in it, without
+    the switch side effects of `_do_resume` (no session_entered, no pause,
+    no detaching the running turn). With a turn running on this connection
+    its events are still streaming in, so there's nothing to resend."""
+    logger.info("[resume] refresh session=%s turn_running=%s", session_id, turn_running)
+    if turn_running:
+        return
+    session = await get_session(db, session_id)
+    if session is None:
+        return
+    messages = await get_session_messages(db, session_id)
+    await websocket.send_json({
+        "type": "session_history",
+        "payload": {"messages": messages},
+    })
+    if session.status == "processing":
+        # Still finishing a turn detached from an earlier connection.
+        agent = await agent_manager.get_agent_by_id(db, session.agent_id)
+        await websocket.send_json({
+            "type": "state_update",
+            "payload": {
+                "active_speaker": agent.name if agent else "agent",
+                "status": "processing",
+                "session_id": str(session_id),
+            },
+        })
 
 
 async def _do_resume(

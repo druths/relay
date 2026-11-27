@@ -279,6 +279,10 @@ struct RelayView: View {
         .task { await relay.connect() }
         .onDisappear { Task { await relay.disconnect() } }
         .onChange(of: scenePhase) { _, phase in
+            ActivityLog.shared.add("scene_phase", context: [
+                "phase": String(describing: phase),
+                "connected": relay.connected,
+            ])
             if phase == .active {
                 Task {
                     // Always resync on foreground — the app may have missed messages

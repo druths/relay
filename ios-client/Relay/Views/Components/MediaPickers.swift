@@ -101,6 +101,10 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
     }
 }
 
+/// Main-actor so the caller's non-Sendable provider never crosses an
+/// isolation boundary; `loadObject`'s callback only resumes the
+/// continuation, so it doesn't matter which thread it runs on.
+@MainActor
 private func _loadImage(from provider: NSItemProvider) async -> UIImage? {
     await withCheckedContinuation { cont in
         provider.loadObject(ofClass: UIImage.self) { object, _ in

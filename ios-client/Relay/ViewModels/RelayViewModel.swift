@@ -120,6 +120,9 @@ final class RelayViewModel {
     let audio = AudioViewModel()
 
     private var eventTask: Task<Void, Never>?
+    /// The reconnect in progress, if any. Foregrounding and a dropped
+    /// socket can both ask to reconnect at once; they share this one.
+    private var reconnectTask: Task<Void, Never>?
     private var currentActivity: Activity<RelayActivityAttributes>?
 
     // Pending session — set immediately on sessionEntered so events route correctly
@@ -179,6 +182,9 @@ final class RelayViewModel {
             return
         }
 
+        // Retire the previous socket's consumer first: its stream ends when
+        // we connect, and it must not then mark the new socket disconnected.
+        eventTask?.cancel()
         await webSocketService.connect(token: token)
         connected = true
 
@@ -189,7 +195,9 @@ final class RelayViewModel {
             for await event in stream {
                 await self.handleEvent(event)
             }
+            guard !Task.isCancelled else { return }
             // Stream ended → disconnected
+            ActivityLog.shared.add("ws_disconnected")
             await MainActor.run {
                 self.connected = false
                 self.status = "disconnected"
@@ -225,9 +233,24 @@ final class RelayViewModel {
     }
 
     func reconnect() async {
+        if let inFlight = reconnectTask {
+            await inFlight.value
+            return
+        }
+        let task = Task { await performReconnect() }
+        reconnectTask = task
+        await task.value
+        reconnectTask = nil
+    }
+
+    private func performReconnect() async {
         suppressNextGreeting = true
         let previousSessionId = activeSessionId  // capture before connect() runs
         let wasLiveMode = isLiveMode             // capture before connect() runs
+        ActivityLog.shared.add("reconnect_started", context: [
+            "session_id": previousSessionId as Any,
+            "in_live_mode": wasLiveMode,
+        ])
         await connect()
         // Backend's `is_live_mode` is a local variable re-initialised
         // to False on every fresh WS connect. Re-send our live-mode
@@ -247,6 +270,10 @@ final class RelayViewModel {
         if let sessionId = previousSessionId, connected {
             await resumeSession(sessionId)
         }
+        ActivityLog.shared.add("reconnect_finished", context: [
+            "connected": connected,
+            "resumed_session_id": (connected ? previousSessionId : nil) as Any,
+        ])
     }
 
     /// Resync state after returning from background. The connection may appear alive
@@ -254,6 +281,10 @@ final class RelayViewModel {
     /// completed in the background). Re-fetch session list and resume the active
     /// session if there is one to pull down the latest history.
     func resync() async {
+        ActivityLog.shared.add("resync", context: [
+            "session_id": activeSessionId as Any,
+            "in_live_mode": isLiveMode,
+        ])
         await fetchSessions()
         await fetchSessionFacets()
         // Note: unlike `reconnect()`, this path reuses the EXISTING
@@ -864,8 +895,10 @@ final class RelayViewModel {
             status: status
         )
 
+        // ActivityKit's Activity is thread-safe but not marked Sendable.
+        nonisolated(unsafe) let sendableActivity = activity
         Task {
-            await activity.update(
+            await sendableActivity.update(
                 ActivityContent(state: updatedState, staleDate: nil)
             )
         }
@@ -880,12 +913,14 @@ final class RelayViewModel {
             status: "ended"
         )
 
+        // ActivityKit's Activity is thread-safe but not marked Sendable.
+        nonisolated(unsafe) let sendableActivity = activity
         Task {
-            await activity.end(
+            await sendableActivity.end(
                 ActivityContent(state: finalState, staleDate: nil),
                 dismissalPolicy: .immediate
             )
-            print("[LiveActivity] Ended: \(activity.id)")
+            print("[LiveActivity] Ended: \(sendableActivity.id)")
         }
 
         currentActivity = nil
@@ -1000,7 +1035,13 @@ final class RelayViewModel {
                 "labels": payload.labels,
                 "in_live_mode": isLiveMode,
             ])
-            if isLiveMode {
+            if payload.sessionId == activeSessionId && pendingSessionId == nil {
+                // Re-entry of the session we're already showing (an older
+                // server re-syncing us): no handoff, so no chime and no
+                // clearing — the session_history that follows refreshes it.
+                activeAgentName = payload.agentName
+                activeSessionLabels = payload.labels
+            } else if isLiveMode {
                 // Stage the session immediately so incoming events route to sessionMessages.
                 // The UI swap (activeSessionId) waits for operator audio to finish.
                 pendingSessionId = payload.sessionId
@@ -1132,10 +1173,11 @@ final class RelayViewModel {
             if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
                 sessions[idx].status = payload.status
             }
-            // If the active session transitioned from processing → paused, a
-            // background-completed response just finished. Re-resume to pull fresh history
-            // and clear the thinking indicator.
-            if payload.sessionId == activeSessionId && payload.status == "paused" {
+            // A reply that finished in the background for the session we're
+            // showing ("paused", or "active" when we'd re-entered it). Resume
+            // to pull fresh history and clear the thinking indicator; for the
+            // session we're in, the server only resends its state.
+            if payload.sessionId == activeSessionId && (payload.status == "paused" || payload.status == "active") {
                 Task { await resumeSession(payload.sessionId) }
             }
 
