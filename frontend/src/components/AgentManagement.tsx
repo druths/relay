@@ -7,7 +7,14 @@ import {
   type ProviderDefaultsGroup,
 } from "../providerSchemas";
 import { apiFetch } from "../api";
-import { LocalSttSettings, getLocalSttProvider, setLocalSttProvider } from "../utils/localSttSettings";
+import {
+  DEFAULT_FLUX_EOT_THRESHOLD, DEFAULT_FLUX_EOT_TIMEOUT_MS, FluxSttSettings,
+  LocalSttSettings, getLocalSttProvider, setLocalSttProvider,
+} from "../utils/localSttSettings";
+
+/** `client_only` STT providers the web client implements itself
+ *  (the rest, e.g. Apple on-device, are iOS-only). */
+const WEB_CLIENT_STT = new Set(["deepgram-flux"]);
 import { type ThemeName, getStoredTheme, applyTheme } from "../theme";
 
 interface Voice {
@@ -120,13 +127,17 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
         // whatever the server has configured.
         const localProvider = getLocalSttProvider();
         setPlatformForm({
-          stt_provider: localProvider === "whisper" ? "whisper-web" : data.stt_provider,
+          stt_provider: localProvider === "whisper"
+            ? "whisper-web"
+            : localProvider === "deepgram-flux" ? "deepgram-flux" : data.stt_provider,
           stt_api_key: data.stt_api_key ?? "",
           stt_silence_threshold_db: String(silenceDb),
           stt_silence_timeout_ms: String(silenceMs),
           stt_min_duration_ms: String(minDur),
           stt_attack_debounce_ms: String(attack),
           stt_no_speech_threshold: String(data.stt_no_speech_threshold),
+          stt_flux_eot_threshold: String(FluxSttSettings.getEotThreshold()),
+          stt_flux_eot_timeout_ms: String(FluxSttSettings.getEotTimeoutMs()),
         });
       })
       .catch(console.error);
@@ -383,14 +394,19 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
       // flag at segment time to decide local vs cloud routing.
       const selectedProvider = platformForm.stt_provider ?? "openai";
       const isLocalWhisper = selectedProvider === "whisper-web";
+      const isFlux = selectedProvider === "deepgram-flux";
+      // Deepgram Flux streaming is a per-device choice too (it uses the
+      // Deepgram TTS key; nothing to save on the server).
       if (isLocalWhisper) {
         setLocalSttProvider("whisper");
+      } else if (isFlux) {
+        setLocalSttProvider("deepgram-flux");
       } else {
         setLocalSttProvider(null);
         if (platformForm.stt_provider) body.stt_provider = platformForm.stt_provider;
       }
       // Send API key only if changed from the masked original; empty string clears.
-      if (!isLocalWhisper && platformForm.stt_api_key !== (platform?.stt_api_key ?? "")) {
+      if (!isLocalWhisper && !isFlux && platformForm.stt_api_key !== (platform?.stt_api_key ?? "")) {
         body.stt_api_key = platformForm.stt_api_key;
       }
       // VAD params are per-device — write to LocalSttSettings, not
@@ -406,6 +422,12 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
       );
       LocalSttSettings.setAttackDebounceMs(
         parseInt(platformForm.stt_attack_debounce_ms || "300"),
+      );
+      FluxSttSettings.setEotThreshold(
+        parseFloat(platformForm.stt_flux_eot_threshold || String(DEFAULT_FLUX_EOT_THRESHOLD)),
+      );
+      FluxSttSettings.setEotTimeoutMs(
+        parseInt(platformForm.stt_flux_eot_timeout_ms || String(DEFAULT_FLUX_EOT_TIMEOUT_MS)),
       );
       body.stt_no_speech_threshold = parseFloat(platformForm.stt_no_speech_threshold || "0.5");
       const res = await apiFetch(`/v1/platform/settings`, {
@@ -857,7 +879,7 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
                     they intercept audio locally before it hits the
                     WS. */}
                 {(schemas?.stt ?? [])
-                  .filter((p) => !p.client_only)
+                  .filter((p) => !p.client_only || WEB_CLIENT_STT.has(p.id))
                   .map((p) => (
                     <option key={p.id} value={p.id}>{p.label}</option>
                   ))}
@@ -874,7 +896,7 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
                 {(() => {
                   const current = platformForm.stt_provider ?? "openai";
                   const match = (schemas?.stt ?? []).find((p) => p.id === current);
-                  if (match?.client_only) {
+                  if (match?.client_only && !WEB_CLIENT_STT.has(match.id)) {
                     return (
                       <option key={current} value={current} disabled>
                         {match.label} — iOS/Catalyst only
@@ -886,7 +908,16 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
               </select>
               {/* On-device Whisper never calls a server provider, so it
                   has no key to set. */}
-              {platformForm.stt_provider !== "whisper-web" && (
+              {platformForm.stt_provider === "deepgram-flux" && (
+                <p className="text-xs text-gray-600">
+                  Live mode streams what you say to Deepgram Flux from the
+                  moment you start speaking. Flux decides when you've
+                  finished from what you said, not just a pause. Uses the
+                  Deepgram key from TTS.
+                </p>
+              )}
+              {platformForm.stt_provider !== "whisper-web"
+                && platformForm.stt_provider !== "deepgram-flux" && (
               <div>
                 <label className="block text-xs text-gray-500 mb-1">API Key</label>
                 <input
@@ -950,6 +981,54 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
                 </p>
               </div>
 
+              {platformForm.stt_provider === "deepgram-flux" ? (
+              <>
+              {/* End-of-turn confidence (Flux) */}
+              <div>
+                <label className="flex justify-between text-xs text-gray-500 mb-1">
+                  <span>End-of-Turn Confidence</span>
+                  <span>{parseFloat(platformForm.stt_flux_eot_threshold || "0.7").toFixed(2)}</span>
+                </label>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={0.95}
+                  step={0.05}
+                  value={parseFloat(platformForm.stt_flux_eot_threshold || "0.7")}
+                  onChange={(e) =>
+                    setPlatformForm((f) => ({ ...f, stt_flux_eot_threshold: e.target.value }))
+                  }
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-gray-600 mt-1">
+                  How sure Flux must be that you've finished before the agent replies. Higher = fewer interruptions, slightly slower replies.
+                </p>
+              </div>
+
+              {/* Max pause (Flux) */}
+              <div>
+                <label className="flex justify-between text-xs text-gray-500 mb-1">
+                  <span>Max Pause</span>
+                  <span>{platformForm.stt_flux_eot_timeout_ms || "3000"} ms</span>
+                </label>
+                <input
+                  type="range"
+                  min={1000}
+                  max={6000}
+                  step={250}
+                  value={parseFloat(platformForm.stt_flux_eot_timeout_ms || "3000")}
+                  onChange={(e) =>
+                    setPlatformForm((f) => ({ ...f, stt_flux_eot_timeout_ms: e.target.value }))
+                  }
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-gray-600 mt-1">
+                  Silence after which your turn ends regardless.
+                </p>
+              </div>
+              </>
+              ) : (
+              <>
               {/* Silence Timeout */}
               <div>
                 <label className="flex justify-between text-xs text-gray-500 mb-1">
@@ -993,6 +1072,9 @@ export function AgentManagement({ agents, onClose, onAgentsChanged }: Props) {
                   Recordings shorter than this are discarded.
                 </p>
               </div>
+
+              </>
+              )}
 
               {/* No-Speech Threshold (OpenAI / Whisper only) */}
               {(platformForm.stt_provider ?? "openai") === "openai" && (

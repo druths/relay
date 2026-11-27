@@ -326,6 +326,18 @@ export interface WsTranscription {
   };
 }
 
+/** The server ended a streaming-STT turn (Deepgram Flux mode): stop
+ *  sending its audio. `reason` is Flux's trigger (`model`, `timeout`,
+ *  `manual`) or `cancelled` / `error` / `no_stream`. */
+export interface WsSttStreamEnd {
+  type: "stt_stream_end";
+  payload: {
+    stream_id: number | null;
+    reason: string;
+    timings?: Record<string, number | null>;
+  };
+}
+
 export interface WsSessionRenamed {
   type: "session_renamed";
   payload: {
@@ -553,6 +565,7 @@ export type WsEvent =
   | WsAudioChunk
   | WsAudioDone
   | WsTranscription
+  | WsSttStreamEnd
   | WsSessionRenamed
   | WsSessionLabelsUpdated
   | WsSessionDeleted

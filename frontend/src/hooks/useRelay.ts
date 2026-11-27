@@ -3,6 +3,7 @@ import type { Agent, Message, Project, Session, UploadItem, WsEvent } from "../t
 import { randomUUID } from "../utils/uuid";
 import { useAudioPlayer } from "./useAudioPlayer";
 import { apiFetch, getWsUrl, listProjects } from "../api";
+import { FluxSttSettings } from "../utils/localSttSettings";
 
 /** A single file-change event observed on the WS, kept in a small ring
  * buffer so the workspace/project panel can render a "recent changes" feed
@@ -197,6 +198,16 @@ export function useRelay() {
   // otherwise pollute the active session's conversation log.
   const suppressNextGreeting = useRef(false);
   const suppressNextAudio = useRef(false);
+  // Streaming STT (Deepgram Flux mode): whoever owns the mic hears
+  // when the server ends a turn, or when the socket drops one.
+  const sttStreamEndListener = useRef<((streamId: number | null, reason: string) => void) | null>(null);
+  // Per-turn latency breadcrumbs, logged as `[voice-timing]` at the
+  // first reply audio. Measured from when the turn was judged over:
+  // Flux's end of turn, or the local silence timeout (cloud upload).
+  const voiceTiming = useRef<{
+    mode: string; endedAt: number; server?: Record<string, number | null>;
+    transcriptMs?: number; firstTextMs?: number;
+  } | null>(null);
 
   // Connect to lobby
   const connect = useCallback(() => {
@@ -243,6 +254,8 @@ export function useRelay() {
 
     socket.onclose = () => {
       setState((s) => ({ ...s, connected: false, status: "disconnected" }));
+      // Any streaming-STT turn died with the socket.
+      sttStreamEndListener.current?.(null, "disconnected");
       // Auto-reconnect unless intentionally disconnected
       if (!intentionalDisconnect.current) {
         const delay = reconnectDelay.current;
@@ -279,6 +292,10 @@ export function useRelay() {
           break;
 
         case "text":
+          if (voiceTiming.current && voiceTiming.current.firstTextMs === undefined
+              && event.payload.speaker === "operator") {
+            voiceTiming.current.firstTextMs = Math.round(performance.now() - voiceTiming.current.endedAt);
+          }
           if (suppressNextGreeting.current && event.payload.speaker === "operator") {
             suppressNextGreeting.current = false;
             break;
@@ -396,6 +413,9 @@ export function useRelay() {
           break;
 
         case "text_delta":
+          if (voiceTiming.current && voiceTiming.current.firstTextMs === undefined) {
+            voiceTiming.current.firstTextMs = Math.round(performance.now() - voiceTiming.current.endedAt);
+          }
           setState((s) => {
             if (!s.activeSessionId) return s;
             const msgs = [...s.sessionMessages];
@@ -561,6 +581,17 @@ export function useRelay() {
           break;
 
         case "audio_chunk":
+          if (voiceTiming.current) {
+            const t = voiceTiming.current;
+            voiceTiming.current = null;
+            console.log("[voice-timing]", {
+              mode: t.mode,
+              transcript_ms: t.transcriptMs,
+              first_text_ms: t.firstTextMs,
+              first_audio_ms: Math.round(performance.now() - t.endedAt),
+              ...(t.server ? { server: t.server } : {}),
+            });
+          }
           if (suppressNextAudio.current) break;
           audioPlayerRef.current.enqueue(
             event.payload.data, event.payload.sequence,
@@ -576,8 +607,21 @@ export function useRelay() {
           audioPlayerRef.current.done();
           break;
 
+        case "stt_stream_end": {
+          const { stream_id, reason, timings } = event.payload;
+          console.log(`[STT][stream] server ended stream ${stream_id ?? "-"} (${reason})`, timings ?? "");
+          sttStreamEndListener.current?.(stream_id, reason);
+          if (["model", "timeout", "manual", "max_duration", "closed"].includes(reason)) {
+            voiceTiming.current = { mode: "flux", endedAt: performance.now(), server: timings };
+          }
+          break;
+        }
+
         case "transcription":
           console.log(`[STT] transcription received: "${event.payload.text}"`);
+          if (voiceTiming.current && voiceTiming.current.transcriptMs === undefined) {
+            voiceTiming.current.transcriptMs = Math.round(performance.now() - voiceTiming.current.endedAt);
+          }
           setState((s) => {
             if (s.activeSessionId) {
               return {
@@ -951,6 +995,7 @@ export function useRelay() {
       return;
     }
     console.log(`[STT] sending audio_input: ${audioBase64.length} base64 chars, format=${format}`);
+    voiceTiming.current = { mode: "server", endedAt: performance.now() };
     const tz = _resolvedTimezone();
     ws.current.send(
       JSON.stringify({
@@ -961,6 +1006,48 @@ export function useRelay() {
       })
     );
   }, []);
+
+  // ── Streaming STT (Deepgram Flux mode) ──────────────────────────
+  // The mic opens a turn at speech onset, streams raw 16-bit PCM as
+  // binary frames, and the server answers `stt_stream_end` when Flux
+  // decides the turn is over. Order matters (start, then audio), and a
+  // single WebSocket preserves it.
+  const sendSttStreamStart = useCallback((streamId: number, sampleRate: number) => {
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+    const tz = _resolvedTimezone();
+    ws.current.send(JSON.stringify({
+      type: "stt_stream_start",
+      payload: {
+        stream_id: streamId,
+        sample_rate: sampleRate,
+        eot_threshold: FluxSttSettings.getEotThreshold(),
+        eot_timeout_ms: FluxSttSettings.getEotTimeoutMs(),
+        ...(tz ? { timezone: tz } : {}),
+      },
+    }));
+  }, []);
+
+  const sendSttStreamAudio = useCallback((pcm: ArrayBuffer) => {
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+    ws.current.send(pcm);
+  }, []);
+
+  const sendSttStreamStop = useCallback((streamId: number) => {
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+    ws.current.send(JSON.stringify({ type: "stt_stream_stop", payload: { stream_id: streamId } }));
+  }, []);
+
+  /** Register the (single) handler for server-ended streams. Returns
+   *  an unsubscribe. */
+  const onSttStreamEnd = useCallback(
+    (fn: (streamId: number | null, reason: string) => void) => {
+      sttStreamEndListener.current = fn;
+      return () => {
+        if (sttStreamEndListener.current === fn) sttStreamEndListener.current = null;
+      };
+    },
+    [],
+  );
 
   // Leave current agent session, return to lobby
   const leaveSession = useCallback(() => {
@@ -1311,6 +1398,10 @@ export function useRelay() {
     disconnect,
     sendMessage,
     sendAudio,
+    sendSttStreamStart,
+    sendSttStreamAudio,
+    sendSttStreamStop,
+    onSttStreamEnd,
     leaveSession,
     resumeSession,
     deleteSession,

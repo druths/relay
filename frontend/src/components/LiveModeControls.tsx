@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLiveMic } from "../hooks/useLiveMic";
 import { useWhisperLocal, decodeWavBase64ToFloat32 } from "../hooks/useWhisperLocal";
-import { getLocalSttProvider } from "../utils/localSttSettings";
+import { FluxSttSettings, getLocalSttProvider } from "../utils/localSttSettings";
 
 /// Always-on live-mode indicator. Mirrors the iOS `SoundWaveView`
 /// style — a compact 5-bar wave that modulates with the mic
@@ -24,16 +24,29 @@ export interface LiveModeControlsProps {
    *  TTS reply. Call `sendInterrupt` so the agent stops talking
    *  and the user's turn supersedes. */
   onBargeIn?: () => void;
+  /** Streaming STT transport (Deepgram Flux mode). Used when this
+   *  browser's STT choice is `deepgram-flux`. */
+  sttStream?: {
+    start: (streamId: number, sampleRate: number) => void;
+    audio: (pcm: ArrayBuffer) => void;
+    stop: (streamId: number) => void;
+    /** Register for server-ended streams; returns an unsubscribe. */
+    onEnd: (fn: (streamId: number | null, reason: string) => void) => () => void;
+  };
   disabled?: boolean;
 }
 
 export function LiveModeControls({
-  onCapture, onLocalText, onBargeIn, disabled,
+  onCapture, onLocalText, onBargeIn, sttStream, disabled,
 }: LiveModeControlsProps) {
   const mic = useLiveMic();
   const whisper = useWhisperLocal();
   const [showDebug, setShowDebug] = useState(false);
   const useLocalWhisper = getLocalSttProvider() === "whisper";
+  // Fixed for this live-mode session, like the provider choice above.
+  const useFlux = getLocalSttProvider() === "deepgram-flux" && !!sttStream;
+  const sttStreamRef = useRef(sttStream);
+  sttStreamRef.current = sttStream;
 
   // Stable refs so the one-shot mount effect below sees current
   // callbacks without re-running on every parent render.
@@ -74,8 +87,21 @@ export function LiveModeControls({
         }
       },
       onSpeechStarted: () => bargeInRef.current?.(),
+      stream: useFlux
+        ? {
+            onStart: (id, sr) => sttStreamRef.current?.start(id, sr),
+            onAudio: (pcm) => sttStreamRef.current?.audio(pcm),
+            onStop: (id) => sttStreamRef.current?.stop(id),
+            // A little past Flux's own silence timeout.
+            silenceCapMs: FluxSttSettings.getEotTimeoutMs() + 2000,
+          }
+        : undefined,
     });
-    return () => mic.stop();
+    const unsubscribe = useFlux ? sttStreamRef.current?.onEnd((id) => mic.streamEnded(id)) : undefined;
+    return () => {
+      unsubscribe?.();
+      mic.stop();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

@@ -42,23 +42,42 @@ function _writeNumber(key: string, value: number) {
   }
 }
 
-/** Per-device STT provider override. When set to `"whisper"`, the
- *  web client transcribes mic segments locally via
- *  `useWhisperLocal` and sends text_input instead of audio_input.
- *  Mirrors the `stt_local_provider` key iOS uses for Apple
- *  on-device STT. */
+/** Per-device STT provider override, mirroring the
+ *  `stt_local_provider` key iOS uses:
+ *  - `"whisper"`: transcribe mic segments locally via
+ *    `useWhisperLocal` and send text_input instead of audio_input.
+ *  - `"deepgram-flux"`: stream each utterance from speech onset
+ *    through the server to Deepgram Flux, which decides when the
+ *    turn is over (see `useLiveMic` streaming mode). */
 const _LOCAL_PROVIDER_KEY = "stt_local_provider";
 
-export type LocalSttProvider = "whisper" | null;
+export type LocalSttProvider = "whisper" | "deepgram-flux" | null;
 
 export function getLocalSttProvider(): LocalSttProvider {
   try {
     const v = localStorage.getItem(_LOCAL_PROVIDER_KEY);
-    return v === "whisper" ? "whisper" : null;
+    return v === "whisper" || v === "deepgram-flux" ? v : null;
   } catch {
     return null;
   }
 }
+
+// Deepgram Flux end-of-turn tuning. Plain defaults — no server value
+// to migrate from.
+export const DEFAULT_FLUX_EOT_THRESHOLD = 0.7;
+export const DEFAULT_FLUX_EOT_TIMEOUT_MS = 3000;
+const _FLUX_EOT_THRESHOLD_KEY = "relay_stt_flux_eot_threshold";
+const _FLUX_EOT_TIMEOUT_KEY = "relay_stt_flux_eot_timeout_ms";
+
+export const FluxSttSettings = {
+  /** How sure Flux must be that you've finished (0.5–1.0). Higher
+   *  waits longer before answering, and interrupts less. */
+  getEotThreshold: (): number => _readNumber(_FLUX_EOT_THRESHOLD_KEY) ?? DEFAULT_FLUX_EOT_THRESHOLD,
+  /** Silence after which Flux ends the turn regardless. */
+  getEotTimeoutMs: (): number => _readNumber(_FLUX_EOT_TIMEOUT_KEY) ?? DEFAULT_FLUX_EOT_TIMEOUT_MS,
+  setEotThreshold: (v: number) => _writeNumber(_FLUX_EOT_THRESHOLD_KEY, v),
+  setEotTimeoutMs: (v: number) => _writeNumber(_FLUX_EOT_TIMEOUT_KEY, v),
+};
 
 export function setLocalSttProvider(v: LocalSttProvider): void {
   try {

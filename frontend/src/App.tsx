@@ -1183,6 +1183,12 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
                     onCapture={(data, format) => relay.sendAudio(data, format)}
                     onLocalText={(text) => relay.sendMessage(text)}
                     onBargeIn={relay.sendInterrupt}
+                    sttStream={{
+                      start: relay.sendSttStreamStart,
+                      audio: relay.sendSttStreamAudio,
+                      stop: relay.sendSttStreamStop,
+                      onEnd: relay.onSttStreamEnd,
+                    }}
                     disabled={!relay.connected}
                   />
                 )}
