@@ -84,6 +84,8 @@ final class AgentManagementViewModel {
                 "stt_min_duration_ms": String(localMinDur),
                 "stt_no_speech_threshold": String(settings.sttNoSpeechThreshold),
                 "stt_attack_debounce_ms": String(localAttack),
+                "stt_flux_eot_threshold": String(LocalSttSettings.fluxEotThreshold),
+                "stt_flux_eot_timeout_ms": String(LocalSttSettings.fluxEotTimeoutMs),
                 "voice_mode_instructions": settings.voiceModeInstructions,
             ]
             savedPlatformForm = platformForm
@@ -320,16 +322,21 @@ final class AgentManagementViewModel {
 
     // MARK: - Save Platform Settings
 
+    /// STT choices stored on this device rather than on the server.
+    static let deviceSttProviders: Set<String> = ["apple", "deepgram-flux"]
+
     func savePlatformSettings() async throws {
         isSavingPlatform = true
         defer { isSavingPlatform = false }
 
         let selectedProvider = platformForm["stt_provider"] ?? "openai"
-        let isLocalStt = selectedProvider == "apple"
+        // Per-device choices (Apple on-device, Deepgram Flux streaming)
+        // live in UserDefaults; the server keeps its own provider for
+        // other clients.
+        let isLocalStt = Self.deviceSttProviders.contains(selectedProvider)
 
-        // Persist local STT choice in UserDefaults
         if isLocalStt {
-            UserDefaults.standard.set("apple", forKey: "stt_local_provider")
+            UserDefaults.standard.set(selectedProvider, forKey: "stt_local_provider")
         } else {
             UserDefaults.standard.removeObject(forKey: "stt_local_provider")
         }
@@ -356,6 +363,12 @@ final class AgentManagementViewModel {
         )
         LocalSttSettings.setAttackDebounceMs(
             Int(Double(platformForm["stt_attack_debounce_ms"] ?? "300") ?? 300),
+        )
+        LocalSttSettings.setFluxEotThreshold(
+            Double(platformForm["stt_flux_eot_threshold"] ?? "") ?? LocalSttSettings.defaultFluxEotThreshold,
+        )
+        LocalSttSettings.setFluxEotTimeoutMs(
+            Int(Double(platformForm["stt_flux_eot_timeout_ms"] ?? "") ?? Double(LocalSttSettings.defaultFluxEotTimeoutMs)),
         )
         // Server-side STT confidence filter remains shared.
         body["stt_no_speech_threshold"] = .double(Double(platformForm["stt_no_speech_threshold"] ?? "0.5") ?? 0.5)

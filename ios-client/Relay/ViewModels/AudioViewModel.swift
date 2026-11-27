@@ -36,8 +36,18 @@ final class AudioViewModel {
         }
     }
 
-    func startListening() {
-        Task { await recorder.startListening() }
+    /// `streaming`: hand utterances off as a live stream (Deepgram Flux
+    /// mode) instead of recorded files. Fixed until the next start.
+    func startListening(streaming: Bool = false, streamSilenceCapMs: Int = 5000) {
+        Task { await recorder.startListening(streaming: streaming, streamSilenceCapMs: streamSilenceCapMs) }
+    }
+
+    func setStreamHandler(_ handler: @escaping @Sendable (AudioRecorderService.StreamEvent) -> Void) {
+        Task { await recorder.set(onStreamEvent: handler) }
+    }
+
+    func streamEnded(id: Int?) {
+        Task { await recorder.streamEnded(id: id) }
     }
 
     func stopListening() {
@@ -130,5 +140,9 @@ extension AudioRecorderService {
 
     func set(onMeteringUpdate: @escaping @Sendable (Float) async -> Void) {
         self.onMeteringUpdate = onMeteringUpdate
+    }
+
+    func set(onStreamEvent: @escaping @Sendable (StreamEvent) -> Void) {
+        self.onStreamEvent = onStreamEvent
     }
 }

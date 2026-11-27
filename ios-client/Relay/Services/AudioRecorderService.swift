@@ -2,9 +2,24 @@ import AVFoundation
 
 /// VAD-based audio recorder with silence detection, dead-input recovery, and continuous mode.
 /// Uses AVAudioEngine + isVoiceProcessingEnabled for hardware noise suppression and AEC.
+///
+/// Two ways to hand off an utterance:
+/// - **File** (default): record from speech onset until `silenceTimeoutMs`
+///   of quiet, then deliver the WAV via `onRecordingComplete`.
+/// - **Streaming** (`streamingMode`): speech onset opens a stream — the
+///   last second of audio first, so the opening word isn't lost to the
+///   attack debounce — and 16 kHz PCM flows out via `onStreamEvent`
+///   until the server says the turn is over (`streamEnded`). Local
+///   silence doesn't end the turn; the server's end-of-turn model does.
 actor AudioRecorderService {
     enum State: Sendable, Equatable {
         case idle, listening, recording, processing
+    }
+
+    enum StreamEvent: Sendable {
+        case start(id: Int, sampleRate: Int)
+        case audio(Data)
+        case stop(id: Int, reason: String)
     }
 
     // MARK: - Public state
@@ -24,6 +39,30 @@ actor AudioRecorderService {
     var onRecordingComplete: (@Sendable (String, String, URL) async -> Void)?
     var onStateChange: (@Sendable (State) async -> Void)?
     var onMeteringUpdate: (@Sendable (Float) async -> Void)?
+    /// Streaming mode output. Synchronous and order-preserving: the
+    /// receiver queues events for sending.
+    var onStreamEvent: (@Sendable (StreamEvent) -> Void)?
+
+    // MARK: - Streaming STT
+
+    /// Set by `startListening(streaming:)`; fixed for the listening session.
+    private(set) var streamingMode = false
+    /// Backstop if the server never ends a turn: this much local silence
+    /// with a stream open stops it.
+    private var streamSilenceCapMs = 5000
+    static let streamSampleRate = 16000
+    private let streamChunkBytes = 2560          // 80 ms, Flux's recommended frame
+    private let preRollBytes = 32000             // 1 s
+    private let maxStreamDuration: Duration = .seconds(120)
+    private let streamFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16, sampleRate: Double(streamSampleRate), channels: 1, interleaved: true,
+    )!
+    private var streamConverter: AVAudioConverter?
+    private var preRoll = Data()
+    private var pendingStreamBytes = Data()
+    private var openStreamId: Int?
+    private var nextStreamId = 1
+    private var streamStart: ContinuousClock.Instant?
 
     // MARK: - Metering
 
@@ -48,6 +87,10 @@ actor AudioRecorderService {
     private var deadInputTicks = 0
     private var engineStoppedTicks = 0
     private var isContinuousRestart = false
+    // Tap buffers reach the actor through one ordered stream — a Task per
+    // buffer can run out of order, which garbles streamed audio.
+    private var tapFeed: AsyncStream<[Float]>.Continuation?
+    private var tapConsumer: Task<Void, Never>?
 
     private let deadInputThreshold: Float = -100
     private let deadInputTickLimit = 5
@@ -55,8 +98,10 @@ actor AudioRecorderService {
 
     // MARK: - Public API
 
-    func startListening() async {
-        print("[STT][lifecycle] startListening called (stopping=\(isStopping), active=\(isActive), state=\(state))")
+    func startListening(streaming: Bool = false, streamSilenceCapMs: Int = 5000) async {
+        streamingMode = streaming
+        self.streamSilenceCapMs = streamSilenceCapMs
+        print("[STT][lifecycle] startListening called (streaming=\(streaming), stopping=\(isStopping), active=\(isActive), state=\(state))")
         let priorState = state
         let priorActive = isActive
         Task { @MainActor in
@@ -116,6 +161,12 @@ actor AudioRecorderService {
         isActive = false
         stopMeteringPoll()
 
+        if streamingMode {
+            endStreamLocally(reason: "stopped")
+            await cleanup()
+            return
+        }
+
         if speechDetected {
             print("[STT][lifecycle] stopListening: has speech → processRecording")
             await processRecording()
@@ -137,8 +188,12 @@ actor AudioRecorderService {
 
     func setMuted(_ muted: Bool) {
         if muted {
+            if openStreamId != nil {
+                endStreamLocally(reason: "muted")
+                resetStreamTurn()
+            }
             stopMeteringPoll()
-            engine?.inputNode.removeTap(onBus: 0)
+            removeTap()
             currentMeteringLevel = -160
             Task { await onMeteringUpdate?(-160) }
             print("[STT] mic muted")
@@ -159,6 +214,15 @@ actor AudioRecorderService {
         AVAudioSession.sharedInstance().currentRoute.inputs.first
     }
 
+    /// The server ended stream `id` (end of turn, error, or it had no
+    /// such stream). `nil` ends whatever is open.
+    func streamEnded(id: Int?) async {
+        guard let open = openStreamId, id == nil || id == open else { return }
+        print("[STT][stream] server ended stream \(open)")
+        resetStreamTurn()
+        await setState(.listening)
+    }
+
     // MARK: - Private
 
     private func startEngine() async {
@@ -168,6 +232,10 @@ actor AudioRecorderService {
             return
         }
 
+        if openStreamId != nil {
+            endStreamLocally(reason: "engine_restart")
+        }
+        resetStreamTurn()
         speechDetected = false
         silenceStart = nil
         attackStart = nil
@@ -202,6 +270,7 @@ actor AudioRecorderService {
                 standardFormatWithSampleRate: nativeSampleRate, channels: 1
             ) else { throw NSError(domain: "AudioRecorder", code: -1, userInfo: nil) }
             tapFormat = monoFormat
+            streamConverter = AVAudioConverter(from: monoFormat, to: streamFormat)
 
             // Prepare WAV output file (Int16 PCM, mono)
             let url = FileManager.default.temporaryDirectory
@@ -236,8 +305,16 @@ actor AudioRecorderService {
     }
 
     private func installTap(on engine: AVAudioEngine, format: AVAudioFormat) {
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
+        tapFeed?.finish()
+        tapConsumer?.cancel()
+        let (buffers, feed) = AsyncStream.makeStream(of: [Float].self)
+        tapFeed = feed
+        tapConsumer = Task { [weak self] in
+            for await samples in buffers {
+                await self?.handleTapData(samples: samples)
+            }
+        }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
             // Copy samples synchronously before crossing the concurrency boundary.
             // [Float] is Sendable; AVAudioPCMBuffer is not.
             let frameCount = Int(buffer.frameLength)
@@ -245,15 +322,35 @@ actor AudioRecorderService {
             if let src = buffer.floatChannelData?[0], frameCount > 0 {
                 memcpy(&samples, src, frameCount * MemoryLayout<Float>.size)
             }
-            Task { await self.handleTapData(samples: samples) }
+            feed.yield(samples)
         }
+    }
+
+    private func removeTap() {
+        engine?.inputNode.removeTap(onBus: 0)
+        tapFeed?.finish()
+        tapFeed = nil
+        tapConsumer?.cancel()
+        tapConsumer = nil
     }
 
     private func handleTapData(samples: [Float]) async {
         guard isActive else { return }
 
+        if streamingMode, let pcm = convertForStream(samples) {
+            if openStreamId != nil {
+                pendingStreamBytes.append(pcm)
+                flushStreamChunks()
+            } else {
+                preRoll.append(pcm)
+                if preRoll.count > preRollBytes {
+                    preRoll = Data(preRoll.suffix(preRollBytes))
+                }
+            }
+        }
+
         // Reconstruct buffer from copied samples and write to file
-        if let file = audioFile,
+        if !streamingMode, let file = audioFile,
            let format = tapFormat,
            let writeBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(samples.count)) {
             writeBuffer.frameLength = UInt32(samples.count)
@@ -287,12 +384,23 @@ actor AudioRecorderService {
                     speechDetected = true
                     attackStart = nil
                     recordStart = .now
+                    if streamingMode { openStream() }
                     await setState(.recording)
                 }
             }
         } else {
             attackStart = nil
-            if speechDetected {
+            if streamingMode {
+                if openStreamId != nil {
+                    if silenceStart == nil { silenceStart = .now }
+                    if ContinuousClock.now - silenceStart! >= .milliseconds(streamSilenceCapMs) {
+                        print("[STT][stream] no end of turn after \(streamSilenceCapMs)ms of silence — stopping")
+                        endStreamLocally(reason: "local_silence")
+                        resetStreamTurn()
+                        await setState(.listening)
+                    }
+                }
+            } else if speechDetected {
                 if silenceStart == nil {
                     silenceStart = .now
                 } else if ContinuousClock.now - silenceStart! >= .milliseconds(silenceTimeoutMs) {
@@ -301,6 +409,93 @@ actor AudioRecorderService {
                 }
             }
         }
+
+        if streamingMode, let id = openStreamId, let start = streamStart,
+           ContinuousClock.now - start >= maxStreamDuration {
+            print("[STT][stream] \(id) hit the max duration — stopping")
+            endStreamLocally(reason: "max_duration")
+            resetStreamTurn()
+            await setState(.listening)
+        }
+    }
+
+    // MARK: - Streaming
+
+    private func openStream() {
+        let id = nextStreamId
+        nextStreamId += 1
+        openStreamId = id
+        streamStart = .now
+        print("[STT][stream] open \(id) (pre-roll \(preRoll.count / 32)ms)")
+        onStreamEvent?(.start(id: id, sampleRate: Self.streamSampleRate))
+        pendingStreamBytes = preRoll
+        preRoll = Data()
+        flushStreamChunks()
+    }
+
+    private func flushStreamChunks(all: Bool = false) {
+        while pendingStreamBytes.count >= streamChunkBytes {
+            onStreamEvent?(.audio(Data(pendingStreamBytes.prefix(streamChunkBytes))))
+            pendingStreamBytes = Data(pendingStreamBytes.dropFirst(streamChunkBytes))
+        }
+        if all, !pendingStreamBytes.isEmpty {
+            onStreamEvent?(.audio(pendingStreamBytes))
+            pendingStreamBytes = Data()
+        }
+    }
+
+    /// Send what's buffered and tell the server to finish the turn with
+    /// what it has heard.
+    private func endStreamLocally(reason: String) {
+        guard let id = openStreamId else { return }
+        flushStreamChunks(all: true)
+        print("[STT][stream] stop \(id) (\(reason))")
+        onStreamEvent?(.stop(id: id, reason: reason))
+        openStreamId = nil
+    }
+
+    /// Back to waiting for speech. Pre-roll restarts empty so the next
+    /// stream can't resend audio the last one already covered.
+    private func resetStreamTurn() {
+        openStreamId = nil
+        streamStart = nil
+        pendingStreamBytes = Data()
+        preRoll = Data()
+        speechDetected = false
+        silenceStart = nil
+        attackStart = nil
+        recordStart = nil
+    }
+
+    /// Native-rate Float32 mono → 16 kHz Int16 mono.
+    private func convertForStream(_ samples: [Float]) -> Data? {
+        guard let converter = streamConverter, let inFormat = tapFormat, !samples.isEmpty,
+              let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(samples.count)),
+              let dst = input.floatChannelData?[0]
+        else { return nil }
+        input.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress { dst.update(from: base, count: samples.count) }
+        }
+        let ratio = streamFormat.sampleRate / inFormat.sampleRate
+        let capacity = AVAudioFrameCount(Double(samples.count) * ratio) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: streamFormat, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            if supplied {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            inputStatus.pointee = .haveData
+            return input
+        }
+        guard status != .error, let channel = output.int16ChannelData, output.frameLength > 0 else {
+            if let error { print("[STT][stream] convert failed: \(error)") }
+            return nil
+        }
+        return Data(bytes: channel[0], count: Int(output.frameLength) * MemoryLayout<Int16>.size)
     }
 
     private func processRecording() async {
@@ -317,7 +512,7 @@ actor AudioRecorderService {
         if isStopping {
             // Full teardown — engine stops here
             stopMeteringPoll()
-            engine?.inputNode.removeTap(onBus: 0)
+            removeTap()
             engine?.stop()
             engine = nil
             audioFile = nil
@@ -410,6 +605,8 @@ actor AudioRecorderService {
 
     private func cleanup() async {
         print("[STT][lifecycle] cleanup (stopping=\(isStopping), active=\(isActive), state=\(state))")
+        endStreamLocally(reason: "cleanup")
+        resetStreamTurn()
         removeInterruptionObserver()
         isActive = false
         isStopping = false
@@ -419,7 +616,7 @@ actor AudioRecorderService {
         currentMeteringLevel = -160
         stopMeteringPoll()
 
-        engine?.inputNode.removeTap(onBus: 0)
+        removeTap()
         engine?.stop()
         engine = nil
         audioFile = nil
@@ -470,7 +667,7 @@ actor AudioRecorderService {
                 print("[STT][recovery] engine stopped for \(engineStoppedTicks) ticks — recovering")
                 engineStoppedTicks = 0
                 stopMeteringPoll()
-                self.engine?.inputNode.removeTap(onBus: 0)
+                removeTap()
                 self.engine = nil
                 audioFile = nil
                 if let url = audioFileURL {
@@ -501,7 +698,7 @@ actor AudioRecorderService {
             if deadInputTicks >= deadInputTickLimit {
                 print("[STT][dead-input] stuck at \(String(format: "%.1f", currentMeteringLevel))dB — full reset")
                 stopMeteringPoll()
-                engine.inputNode.removeTap(onBus: 0)
+                removeTap()
                 engine.stop()
                 self.engine = nil
                 audioFile = nil
@@ -558,7 +755,7 @@ actor AudioRecorderService {
         case .began:
             print("[STT][interruption] Audio session interrupted")
             stopMeteringPoll()
-            engine?.inputNode.removeTap(onBus: 0)
+            removeTap()
             engine?.stop()
             engine = nil
             audioFile = nil

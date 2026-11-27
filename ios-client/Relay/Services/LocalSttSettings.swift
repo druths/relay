@@ -38,6 +38,29 @@ enum LocalSttSettings {
         UserDefaults.standard.object(forKey: kAttackDebounceMs) as? Int
     }
 
+    // Deepgram Flux end-of-turn tuning (streaming mode). Plain
+    // defaults — no server value to migrate from.
+    static let defaultFluxEotThreshold: Double = 0.7
+    static let defaultFluxEotTimeoutMs: Int = 3000
+    private static let kFluxEotThreshold = "relay_stt_flux_eot_threshold"
+    private static let kFluxEotTimeoutMs = "relay_stt_flux_eot_timeout_ms"
+
+    /// How sure Flux must be that you've finished (0.5–1.0). Higher
+    /// waits longer before answering, and interrupts less.
+    static var fluxEotThreshold: Double {
+        UserDefaults.standard.object(forKey: kFluxEotThreshold) as? Double ?? defaultFluxEotThreshold
+    }
+    /// Silence after which Flux ends the turn regardless.
+    static var fluxEotTimeoutMs: Int {
+        UserDefaults.standard.object(forKey: kFluxEotTimeoutMs) as? Int ?? defaultFluxEotTimeoutMs
+    }
+    static func setFluxEotThreshold(_ v: Double) {
+        UserDefaults.standard.set(v, forKey: kFluxEotThreshold)
+    }
+    static func setFluxEotTimeoutMs(_ v: Int) {
+        UserDefaults.standard.set(v, forKey: kFluxEotTimeoutMs)
+    }
+
     static func setSilenceThresholdDb(_ v: Double) {
         UserDefaults.standard.set(v, forKey: kSilenceThresholdDb)
     }

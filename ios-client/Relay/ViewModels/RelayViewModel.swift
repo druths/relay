@@ -147,6 +147,28 @@ final class RelayViewModel {
         UserDefaults.standard.string(forKey: "stt_local_provider") == "apple"
     }
 
+    /// Live mode streams each utterance to Deepgram Flux (via the
+    /// server), which decides when you've finished speaking.
+    var useFluxStt: Bool {
+        UserDefaults.standard.string(forKey: "stt_local_provider") == "deepgram-flux"
+    }
+
+    /// Latency breadcrumbs for one voice turn, from the moment the turn
+    /// was judged over (Flux end of turn, or the local silence timeout
+    /// in the file modes). Logged as `voice_timing` at the first audio.
+    private struct VoiceTurnTiming {
+        let mode: String
+        let endedAt: Date
+        var server: [String: JSONValue]?
+        var transcriptMs: Int?
+        var firstTextMs: Int?
+    }
+    private var voiceTiming: VoiceTurnTiming?
+
+    private func voiceTimingMs() -> Int? {
+        voiceTiming.map { Int(Date().timeIntervalSince($0.endedAt) * 1000) }
+    }
+
     init(authService: AuthService) {
         self.authService = authService
         self.apiClient = APIClient(authService: authService)
@@ -172,6 +194,17 @@ final class RelayViewModel {
                 try? await self.webSocketService.send(.interrupt)
             }
         )
+
+        // Streaming STT: the recorder emits start/audio/stop in order;
+        // send them in that order on a single task.
+        let (streamEvents, streamFeed) = AsyncStream.makeStream(of: AudioRecorderService.StreamEvent.self)
+        audio.setStreamHandler { streamFeed.yield($0) }
+        let ws = webSocketService
+        Task.detached {
+            for await event in streamEvents {
+                await RelayViewModel.forward(event, via: ws)
+            }
+        }
     }
 
     // MARK: - Connection
@@ -198,6 +231,8 @@ final class RelayViewModel {
             guard !Task.isCancelled else { return }
             // Stream ended → disconnected
             ActivityLog.shared.add("ws_disconnected")
+            // Any streaming-STT turn died with the socket.
+            audio.streamEnded(id: nil)
             await MainActor.run {
                 self.connected = false
                 self.status = "disconnected"
@@ -586,6 +621,24 @@ final class RelayViewModel {
         uploads.removeAll { $0.id == id }
     }
 
+    nonisolated private static func forward(
+        _ event: AudioRecorderService.StreamEvent, via ws: WebSocketService,
+    ) async {
+        switch event {
+        case .start(let id, let sampleRate):
+            try? await ws.send(.sttStreamStart(
+                streamId: id, sampleRate: sampleRate,
+                eotThreshold: LocalSttSettings.fluxEotThreshold,
+                eotTimeoutMs: LocalSttSettings.fluxEotTimeoutMs,
+                timezone: TimeZone.current.identifier,
+            ))
+        case .audio(let data):
+            try? await ws.sendBinary(data)
+        case .stop(let id, _):
+            try? await ws.send(.sttStreamStop(streamId: id))
+        }
+    }
+
     func sendAudio(_ base64: String, format: String) async {
         print("[STT] sending audio_input: \(base64.count) base64 chars, format=\(format)")
         do {
@@ -596,6 +649,7 @@ final class RelayViewModel {
     }
 
     private func handleRecordingComplete(base64: String, format: String, fileURL: URL) async {
+        voiceTiming = VoiceTurnTiming(mode: useLocalStt ? "apple" : "server", endedAt: Date())
         if useLocalStt {
             do {
                 let text = try await speechService.transcribe(url: fileURL)
@@ -828,7 +882,12 @@ final class RelayViewModel {
         // cleared when they do.
         suppressNextGreeting = false
         ChimeGenerator.playLiveStart()
-        audio.startListening()
+        // Local backstop for a turn the server never ends: a little past
+        // Flux's own silence timeout.
+        audio.startListening(
+            streaming: useFluxStt,
+            streamSilenceCapMs: LocalSttSettings.fluxEotTimeoutMs + 2000,
+        )
         startLiveActivity()
         Task { try? await webSocketService.send(.setLiveMode(enabled: true)) }
         ActivityLog.shared.add("live_mode_entered", context: [
@@ -857,6 +916,28 @@ final class RelayViewModel {
 
     func stopAudio() {
         audio.stopAudio()
+    }
+
+    /// One `voice_timing` entry per turn, at its first audio: how long
+    /// after the turn ended the transcript, the first reply text and the
+    /// first audio arrived. In Flux mode `server` adds Flux's own wait
+    /// after your last word (`endpoint_delay_ms`).
+    private func logVoiceTiming() {
+        guard let t = voiceTiming else { return }
+        voiceTiming = nil
+        var context: [String: Any] = [
+            "mode": t.mode,
+            "transcript_ms": t.transcriptMs as Any,
+            "first_text_ms": t.firstTextMs as Any,
+            "first_audio_ms": voiceTimingMs(from: t) as Any,
+        ]
+        if let server = t.server { context["server"] = server.mapValues(\.anyValue) }
+        print("[voice-timing] \(context)")
+        ActivityLog.shared.add("voice_timing", context: context)
+    }
+
+    private func voiceTimingMs(from t: VoiceTurnTiming) -> Int {
+        Int(Date().timeIntervalSince(t.endedAt) * 1000)
     }
 
     // MARK: - Live Activity
@@ -987,6 +1068,9 @@ final class RelayViewModel {
             }
 
         case .text(let payload):
+            if voiceTiming?.firstTextMs == nil, payload.speaker == "operator", let ms = voiceTimingMs() {
+                voiceTiming?.firstTextMs = ms
+            }
             if suppressNextGreeting && payload.speaker == "operator" {
                 if !isLiveMode { suppressNextGreeting = false }
                 break
@@ -1222,6 +1306,7 @@ final class RelayViewModel {
             sessionMessages.append(Message(role: role, textContent: "", createdAt: Date(), isStreaming: true))
 
         case .textDelta(let payload):
+            if voiceTiming?.firstTextMs == nil, let ms = voiceTimingMs() { voiceTiming?.firstTextMs = ms }
             guard isInSession, !sessionMessages.isEmpty else { break }
             let lastIdx = sessionMessages.count - 1
             if sessionMessages[lastIdx].isStreaming {
@@ -1279,6 +1364,7 @@ final class RelayViewModel {
 
         case .audioChunk(let payload):
             guard isLiveMode else { break }
+            logVoiceTiming()
             // Mirror of the .audioStart speaker guard — only drop
             // operator-greeting audio when the suppress flag is on;
             // never collateral-damage an agent turn's chunks.
@@ -1309,8 +1395,21 @@ final class RelayViewModel {
             print("[TTS][relay] audio_done from \(payload.speaker)")
             Task { await audio.player.done() }
 
+        case .sttStreamEnd(let payload):
+            print("[STT][stream] server ended stream \(payload.streamId.map(String.init) ?? "-") (\(payload.reason))")
+            audio.streamEnded(id: payload.streamId)
+            if ["model", "timeout", "manual", "max_duration", "closed"].contains(payload.reason) {
+                voiceTiming = VoiceTurnTiming(mode: "flux", endedAt: Date(), server: payload.timings)
+            }
+            ActivityLog.shared.add("stt_stream_end", context: [
+                "stream_id": payload.streamId as Any,
+                "reason": payload.reason,
+                "timings": (payload.timings ?? [:]).mapValues(\.anyValue),
+            ])
+
         case .transcription(let payload):
             print("[STT] transcription received: \"\(payload.text)\"")
+            if voiceTiming?.transcriptMs == nil, let ms = voiceTimingMs() { voiceTiming?.transcriptMs = ms }
             if isLiveMode { HapticService.impact(.light) }
             let msg = Message(role: .user, textContent: payload.text, createdAt: Date())
             if isInSession {

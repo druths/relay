@@ -55,6 +55,14 @@ actor WebSocketService {
         try await task.send(.string(json))
     }
 
+    /// Raw audio for an open streaming-STT turn.
+    func sendBinary(_ data: Data) async throws {
+        guard let task, isConnected else {
+            throw WebSocketError.notConnected
+        }
+        try await task.send(.data(data))
+    }
+
     // MARK: - Private
 
     private func receiveLoop() async {

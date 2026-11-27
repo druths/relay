@@ -22,6 +22,7 @@ enum WebSocketEvent {
     case audioChunk(AudioChunkPayload)
     case audioDone(AudioDonePayload)
     case transcription(TranscriptionPayload)
+    case sttStreamEnd(SttStreamEndPayload)
     case agentFile(AgentFilePayload)
     case projectFileChanged(ProjectFileChangedPayload)
     case workspaceFileChanged(WorkspaceFileChangedPayload)
@@ -255,6 +256,20 @@ struct AudioDonePayload: Codable {
 
 struct TranscriptionPayload: Codable {
     let text: String
+}
+
+/// The server ended a streaming-STT turn: stop sending its audio.
+/// `reason` is Flux's trigger (`model`, `timeout`, `manual`) or
+/// `cancelled` / `error` / `no_stream`; `timings` are server-side ms.
+struct SttStreamEndPayload: Codable {
+    let streamId: Int?
+    let reason: String
+    let timings: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+        case streamId = "stream_id"
+        case reason, timings
+    }
 }
 
 struct ErrorPayload: Codable {
@@ -549,6 +564,8 @@ extension WebSocketEvent {
                 return .audioDone(try decoder.decode(AudioDonePayload.self, from: payloadData))
             case "transcription":
                 return .transcription(try decoder.decode(TranscriptionPayload.self, from: payloadData))
+            case "stt_stream_end":
+                return .sttStreamEnd(try decoder.decode(SttStreamEndPayload.self, from: payloadData))
             case "agent_file":
                 return .agentFile(try decoder.decode(AgentFilePayload.self, from: payloadData))
             case "project_file_changed":
@@ -685,6 +702,10 @@ enum JSONValue: Codable, Sendable, Equatable {
 enum ClientEvent {
     case textInput(text: String, timezone: String? = nil)
     case audioInput(data: String, format: String, timezone: String? = nil)
+    /// Open a streaming-STT turn; binary frames that follow are its audio.
+    case sttStreamStart(streamId: Int, sampleRate: Int, eotThreshold: Double, eotTimeoutMs: Int, timezone: String?)
+    /// Finish the turn with what the server has heard so far.
+    case sttStreamStop(streamId: Int)
     case leaveSession
     case resumeSession(sessionId: String)
     case interrupt
@@ -709,6 +730,15 @@ enum ClientEvent {
             var payload: [String: Any] = ["data": data, "format": format]
             if let tz { payload["timezone"] = tz }
             dict = ["type": "audio_input", "payload": payload]
+        case .sttStreamStart(let streamId, let sampleRate, let eotThreshold, let eotTimeoutMs, let tz):
+            var payload: [String: Any] = [
+                "stream_id": streamId, "sample_rate": sampleRate,
+                "eot_threshold": eotThreshold, "eot_timeout_ms": eotTimeoutMs,
+            ]
+            if let tz { payload["timezone"] = tz }
+            dict = ["type": "stt_stream_start", "payload": payload]
+        case .sttStreamStop(let streamId):
+            dict = ["type": "stt_stream_stop", "payload": ["stream_id": streamId]]
         case .leaveSession:
             dict = ["type": "leave_session"]
         case .resumeSession(let sessionId):

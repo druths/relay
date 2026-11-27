@@ -26,6 +26,17 @@ PROVIDER_SCHEMAS: list[dict] = [
         "client_only": True,  # STT happens on the device, no server provider
     },
     {
+        # iOS live mode: the phone streams each utterance (from speech
+        # onset) through the server to Deepgram Flux, whose end-of-turn
+        # model decides when the user has finished. A per-device choice
+        # like Apple, so never saved as the platform provider. Uses the
+        # Deepgram key from TTS. See app/services/stt/flux.py.
+        "id": "deepgram-flux",
+        "label": "Deepgram Flux (Streaming)",
+        "fields": [],
+        "client_only": True,
+    },
+    {
         "id": "openai",
         "label": "OpenAI (Whisper)",
         # STT has no per-agent fields, but the API key is platform-defaultable

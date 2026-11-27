@@ -491,6 +491,8 @@ struct AgentManagementView: View {
 
                 if sttProvider == "apple" {
                     hintText("Uses iOS on-device speech recognition. No API key or server-side STT required.")
+                } else if sttProvider == "deepgram-flux" {
+                    hintText("Live mode streams what you say to Deepgram Flux from the moment you start speaking. Flux decides when you've finished from what you said, not just a pause. Uses the Deepgram key from TTS.")
                 } else {
                     sectionLabel("API Key")
                     platformTextField("stt_api_key",
@@ -510,11 +512,19 @@ struct AgentManagementView: View {
                 platformSlider("Silence Threshold", key: "stt_silence_threshold_db", range: -50...(-10), step: 1, unit: " dB")
                 hintText("Minimum dB level to detect speech. Higher = less sensitive.")
 
-                platformSlider("Silence Timeout", key: "stt_silence_timeout_ms", range: 200...2000, step: 50, unit: " ms")
-                hintText("How long silence must last before ending a recording.")
+                if sttProvider == "deepgram-flux" {
+                    platformSlider("End-of-Turn Confidence", key: "stt_flux_eot_threshold", range: 0.5...0.95, step: 0.05, unit: "", format: "%.2f")
+                    hintText("How sure Flux must be that you've finished before the agent replies. Higher = fewer interruptions, slightly slower replies.")
 
-                platformSlider("Min Duration", key: "stt_min_duration_ms", range: 200...1000, step: 50, unit: " ms")
-                hintText("Recordings shorter than this are discarded.")
+                    platformSlider("Max Pause", key: "stt_flux_eot_timeout_ms", range: 1000...6000, step: 250, unit: " ms")
+                    hintText("Silence after which your turn ends regardless.")
+                } else {
+                    platformSlider("Silence Timeout", key: "stt_silence_timeout_ms", range: 200...2000, step: 50, unit: " ms")
+                    hintText("How long silence must last before ending a recording.")
+
+                    platformSlider("Min Duration", key: "stt_min_duration_ms", range: 200...1000, step: 50, unit: " ms")
+                    hintText("Recordings shorter than this are discarded.")
+                }
 
                 platformSlider("Attack Debounce", key: "stt_attack_debounce_ms", range: 0...600, step: 100, unit: " ms")
                 hintText("How long a sound must be sustained before speech is detected. Filters sharp transients like claps or door slams.")

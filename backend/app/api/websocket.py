@@ -29,6 +29,7 @@ from app.services import agent_manager
 from app.api.platform import _get_setting
 from app.api.auth import verify_ws_token
 from app.services.stt import get_stt_provider_from_db
+from app.services.stt.flux import FluxTurn, flux_key
 from app.services.tts import get_tts_provider
 
 logger = logging.getLogger(__name__)
@@ -144,7 +145,14 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
             # results are consumed in arrival order so utterances never
             # reach the agent out of sequence.
             stt_tasks: deque[asyncio.Task] = deque()
-            recv_task: asyncio.Task = asyncio.create_task(websocket.receive_text())
+            # Streaming STT (iOS "Deepgram Flux" mode): the turn the
+            # client's binary audio frames currently feed. Its task sits
+            # in stt_tasks with the batch transcriptions.
+            stream_turn: FluxTurn | None = None
+            stream_turn_id: int | None = None
+            # Audio arrived with no turn open; told the client once.
+            orphan_audio_notified = False
+            recv_task: asyncio.Task = asyncio.create_task(_receive(websocket))
 
             try:
                 while True:
@@ -198,7 +206,23 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
 
                     # New message arrived; re-raise any transport errors (e.g. WebSocketDisconnect)
                     raw = recv_task.result()
-                    recv_task = asyncio.create_task(websocket.receive_text())
+                    recv_task = asyncio.create_task(_receive(websocket))
+                    if isinstance(raw, bytes):
+                        # Streaming STT audio for the open turn.
+                        if stream_turn is not None and not stream_turn.ended:
+                            stream_turn.feed(raw)
+                        elif stream_turn is None and not orphan_audio_notified:
+                            # The client thinks a turn is open that never
+                            # started here: tell it to stop. (A turn that
+                            # just ended tells the client itself.)
+                            orphan_audio_notified = True
+                            await websocket.send_json({
+                                "type": "stt_stream_end",
+                                "payload": {"stream_id": stream_turn_id, "reason": "no_stream"},
+                            })
+                        continue
+                    if not raw:
+                        continue
                     data = json.loads(raw)
                     msg_type = data.get("type")
                     # Turns write through their own sessions; drop anything
@@ -264,6 +288,46 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
                             _transcribe(websocket, stt, audio_data_b64, audio_format,
                                         no_speech_threshold, tz)
                         ))
+
+                    elif msg_type == "stt_stream_start":
+                        payload = data.get("payload") or {}
+                        if stream_turn is not None and not stream_turn.ended:
+                            # A new utterance before the old one ended:
+                            # finish the old one; its words still count.
+                            stream_turn.stop()
+                        stream_turn = None
+                        stream_turn_id = payload.get("stream_id")
+                        orphan_audio_notified = False
+                        key = flux_key(await _get_setting(db, "tts_deepgram_api_key") or None)
+                        if not key:
+                            await websocket.send_json({
+                                "type": "error",
+                                "payload": {"message": "Deepgram API key not configured for streaming STT"},
+                            })
+                            await websocket.send_json({
+                                "type": "stt_stream_end",
+                                "payload": {"stream_id": stream_turn_id, "reason": "error"},
+                            })
+                            continue
+                        stream_turn = FluxTurn(
+                            key,
+                            sample_rate=int(payload.get("sample_rate") or 16000),
+                            eot_threshold=_float_or_none(payload.get("eot_threshold")),
+                            eot_timeout_ms=_int_or_none(payload.get("eot_timeout_ms")),
+                        )
+                        logger.info("[flux] stream=%s start (sr=%d eot=%.2f timeout=%dms)",
+                                    stream_turn_id, stream_turn.sample_rate,
+                                    stream_turn.eot_threshold, stream_turn.eot_timeout_ms)
+                        stt_tasks.append(asyncio.create_task(
+                            _run_stream_turn(websocket, stream_turn, stream_turn_id,
+                                             payload.get("timezone"))
+                        ))
+
+                    elif msg_type == "stt_stream_stop":
+                        sid = (data.get("payload") or {}).get("stream_id")
+                        if stream_turn is not None and sid == stream_turn_id:
+                            logger.info("[flux] stream=%s stop requested by client", sid)
+                            stream_turn.stop()
 
                     elif msg_type == "leave_session":
                         _cancel_stt_tasks(stt_tasks)
@@ -421,6 +485,72 @@ async def lobby_ws(websocket: WebSocket, token: str = Query(...)):
             )
         except Exception:
             pass
+
+
+async def _receive(websocket: WebSocket) -> str | bytes:
+    """Next client frame: JSON text, or raw audio for streaming STT."""
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+    if message.get("bytes") is not None:
+        return message["bytes"]
+    return message.get("text") or ""
+
+
+def _float_or_none(v) -> float | None:
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _int_or_none(v) -> int | None:
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _run_stream_turn(
+    websocket: WebSocket,
+    turn: FluxTurn,
+    stream_id: int | None,
+    timezone: str | None,
+) -> tuple[str, str | None]:
+    """Run one streaming STT turn and tell the client when it is over, so
+    it stops sending audio. Returns (text, tz) like `_transcribe`."""
+
+    async def tell_client(reason: str, timings: dict | None = None) -> None:
+        payload: dict = {"stream_id": stream_id, "reason": reason}
+        if timings:
+            payload["timings"] = timings
+        try:
+            await websocket.send_json({"type": "stt_stream_end", "payload": payload})
+        except Exception:
+            pass
+
+    try:
+        result = await turn.run()
+    except asyncio.CancelledError:
+        # Dropped (left the session, socket closing): the client is
+        # still streaming into nothing.
+        await tell_client("cancelled")
+        raise
+    logger.info(
+        "[flux] stream=%s end trigger=%s chars=%d %s",
+        stream_id, result.trigger, len(result.text),
+        " ".join(f"{k}={v}" for k, v in result.timings.items()),
+    )
+    await tell_client(result.trigger, result.timings)
+    if result.trigger == "error" and not result.text:
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "payload": {"message": "Streaming transcription failed"},
+            })
+        except Exception:
+            pass
+    return result.text, timezone
 
 
 async def _transcribe(
