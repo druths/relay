@@ -887,3 +887,12 @@ body {
   background-color: var(--primary) !important;
   color: var(--bg) !important;
 }
+
+/* Search-result snippet highlight. Built from theme tokens so every
+   theme gets a readable version. */
+.session-match-hit {
+  background: color-mix(in srgb, var(--primary-light) 28%, transparent);
+  color: var(--text-primary);
+  border-radius: 2px;
+  padding: 0 1px;
+}

@@ -18,6 +18,9 @@ struct Session: Codable, Identifiable, Equatable {
     /// URL of the ark backend hosting `projectId` (both nil when not bound).
     var projectId: String?
     var projectServerId: String?
+    /// Search results only: the best-matching message, as plain and
+    /// highlighted runs. Nil when only the title/summary matched.
+    var match: SessionSearchMatch?
 
     var id: String { sessionId }
 
@@ -35,6 +38,7 @@ struct Session: Codable, Identifiable, Equatable {
         case providerState = "provider_state"
         case projectId = "project_id"
         case projectServerId = "project_server_id"
+        case match
     }
 
     init(from decoder: Decoder) throws {
@@ -52,5 +56,27 @@ struct Session: Codable, Identifiable, Equatable {
         providerState = try container.decodeIfPresent([String: String].self, forKey: .providerState) ?? [:]
         projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
         projectServerId = try container.decodeIfPresent(String.self, forKey: .projectServerId)
+        match = try container.decodeIfPresent(SessionSearchMatch.self, forKey: .match)
+    }
+}
+
+/// Why a session matched a search: a snippet of its best-matching
+/// message, split into plain and highlighted runs.
+struct SessionSearchMatch: Codable, Equatable {
+    struct Segment: Codable, Equatable {
+        let text: String
+        let hit: Bool
+    }
+
+    let messageId: String
+    let role: String
+    let createdAt: String
+    let segments: [Segment]
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case role
+        case createdAt = "created_at"
+        case segments
     }
 }

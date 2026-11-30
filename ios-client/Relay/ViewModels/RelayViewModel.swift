@@ -782,29 +782,69 @@ final class RelayViewModel {
         }
     }
 
+    /// What the sessions list is showing. Remembered so background
+    /// refreshes (session entered, left, created) reload the current
+    /// search/filter instead of resetting to the newest page.
+    private struct SessionQuery {
+        var search: String?
+        var label: String?
+        var project: String?
+        var limit = RelayViewModel.sessionPage
+    }
+
+    nonisolated static let sessionPage = 30
+    private var sessionQuery = SessionQuery()
+    private var sessionFetchSeq = 0
+    /// The last fetch filled its page, so there may be more to load.
+    var sessionsHasMore = false
+
+    /// Fetch the sessions list. Passing any argument sets a new query and
+    /// starts back at one page; no arguments reloads the current one. With
+    /// `search` the server ranks by relevance across message text and
+    /// attaches a snippet (`match`) to each result.
     func fetchSessions(
         search: String? = nil,
         label: String? = nil,
         project: String? = nil,
     ) async {
+        if search != nil || label != nil || project != nil {
+            sessionQuery = SessionQuery(search: search, label: label, project: project)
+        }
+        await loadSessions()
+    }
+
+    /// Percent-encode a query value, including the `&`, `=`, `+`, `#`
+    /// and `?` that `.urlQueryAllowed` lets through.
+    nonisolated private static func queryEscape(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#?")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    func loadMoreSessions() async {
+        sessionQuery.limit += Self.sessionPage
+        await loadSessions()
+    }
+
+    private func loadSessions() async {
+        let q = sessionQuery
+        sessionFetchSeq += 1
+        let seq = sessionFetchSeq
+        var params = ["limit=\(q.limit)"]
+        func add(_ name: String, _ value: String?) {
+            guard let v = value?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return }
+            params.append("\(name)=\(Self.queryEscape(v))")
+        }
+        add("search", q.search)
+        add("label", q.label)
+        add("project", q.project)
+        let query = params.joined(separator: "&")
         do {
-            var path = "/v1/sessions"
-            var params: [String] = []
-            if let s = search, !s.isEmpty,
-               let encoded = s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                params.append("search=\(encoded)")
-            }
-            if let l = label, !l.isEmpty,
-               let encoded = l.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                params.append("label=\(encoded)")
-            }
-            if let p = project, !p.isEmpty,
-               let encoded = p.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                params.append("project=\(encoded)")
-            }
-            if !params.isEmpty { path += "?" + params.joined(separator: "&") }
-            let fetched: [Session] = try await apiClient.request("GET", path: path)
+            let fetched: [Session] = try await apiClient.request("GET", path: "/v1/sessions?\(query)")
+            // Overlapping fetches: only the latest may land.
+            guard seq == sessionFetchSeq else { return }
             sessions = fetched
+            sessionsHasMore = fetched.count >= q.limit
         } catch {
             print("[Relay] Failed to fetch sessions: \(error)")
         }

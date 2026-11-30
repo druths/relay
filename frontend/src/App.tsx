@@ -311,25 +311,13 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
   const projectNameOf = (sessionProjectId?: string | null) =>
     sessionProjectId ? projectsById.get(sessionProjectId)?.name ?? null : null;
 
-  // Filter sessions by label, project, and search. Search matches the
-  // session name, agent name, label names, AND project name — chips and
-  // labels live in the same conceptual space, so the search bar finds
-  // either. Project + label filters compose with AND semantics.
+  // Label/project filters also run server-side; re-applying them here
+  // just keeps the list honest while a refetch is in flight. Search is
+  // the server's alone: it ranks by relevance and matches message text
+  // the client never sees, so filtering again here would hide results.
   const filteredSessions = relay.sessions.filter((s) => {
     if (labelFilter && !s.labels?.includes(labelFilter)) return false;
     if (projectFilter && s.project_id !== projectFilter) return false;
-    if (sessionSearch) {
-      const q = sessionSearch.toLowerCase();
-      const haystack = [
-        s.name ?? "",
-        s.agent_name,
-        ...(s.labels ?? []),
-        projectNameOf(s.project_id) ?? "",
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!haystack.includes(q)) return false;
-    }
     return true;
   });
 
@@ -661,7 +649,18 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
                           ))}
                         </div>
                       )}
-                      {s.summary && (
+                      {s.match ? (
+                        <div className="text-xs text-gray-500 mt-0.5 line-clamp-3 session-match">
+                          <span className="text-gray-600">{s.match.role === "user" ? "You: " : `${s.agent_name}: `}</span>
+                          {s.match.segments.map((seg, i) =>
+                            seg.hit ? (
+                              <mark key={i} className="session-match-hit">{seg.text}</mark>
+                            ) : (
+                              <span key={i}>{seg.text}</span>
+                            ),
+                          )}
+                        </div>
+                      ) : s.summary && (
                         <div className="text-xs text-gray-600 mt-0.5 line-clamp-2">
                           {s.summary}
                         </div>
@@ -792,6 +791,14 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
                 </div>
               ))}
             </div>
+            {relay.sessionsHasMore && (
+              <button
+                onClick={() => relay.loadMoreSessions()}
+                className="w-full text-center px-3 py-1.5 text-xs text-gray-500 hover:text-gray-300 transition-colors"
+              >
+                Load more
+              </button>
+            )}
           </div>
         )}
 

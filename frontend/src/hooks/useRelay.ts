@@ -17,6 +17,8 @@ export interface FileChangeEvent {
 }
 
 const FILE_CHANGE_BUFFER_SIZE = 200;
+/** Sessions per page in the sidebar list (and per "Load more"). */
+const SESSION_PAGE = 30;
 
 /** Compaction-in-flight snapshot per session. Set on `compaction_started`,
  *  cleared on `_completed`/`_failed`/`_skipped`. Keyed by Relay
@@ -47,6 +49,8 @@ export interface RelayState {
   sessionMessages: Message[];
   agents: Agent[];
   sessions: Session[];
+  /** The last fetch filled its page, so there may be more to load. */
+  sessionsHasMore: boolean;
   allLabels: string[];
   sttAvailable: boolean;
   projects: Project[];
@@ -98,6 +102,7 @@ export function useRelay() {
     sessionMessages: [],
     agents: [],
     sessions: [],
+    sessionsHasMore: false,
     allLabels: [],
     sttAvailable: false,
     projects: [],
@@ -152,23 +157,44 @@ export function useRelay() {
     }
   }, []);
 
-  // Fetch sessions list. When any of `search` / `label` / `project` is
-  // non-empty, the server returns matches beyond the default 20-most-
-  // recent so older filtered sessions remain reachable.
+  // Fetch the sessions list for the current query (search / label /
+  // project), remembered here so background refreshes — session entered,
+  // left, created — reload what the user is looking at instead of
+  // resetting to the newest page. Passing `opts` sets a new query and
+  // starts back at one page; `loadMoreSessions` grows it. With `search`
+  // the server ranks by relevance across message text and attaches a
+  // snippet (`match`) to each result.
+  const sessionQuery = useRef<{ search?: string; label?: string; project?: string; limit: number }>({
+    limit: SESSION_PAGE,
+  });
+  const sessionFetchSeq = useRef(0);
   const fetchSessions = useCallback(async (opts?: { search?: string; label?: string; project?: string }) => {
+    if (opts) sessionQuery.current = { ...opts, limit: SESSION_PAGE };
+    const q = sessionQuery.current;
+    const seq = ++sessionFetchSeq.current;
     try {
       const params = new URLSearchParams();
-      if (opts?.search) params.set("search", opts.search);
-      if (opts?.label) params.set("label", opts.label);
-      if (opts?.project) params.set("project", opts.project);
-      const qs = params.toString();
-      const res = await apiFetch(`/v1/sessions${qs ? `?${qs}` : ""}`);
+      if (q.search?.trim()) params.set("search", q.search.trim());
+      if (q.label) params.set("label", q.label);
+      if (q.project) params.set("project", q.project);
+      params.set("limit", String(q.limit));
+      const res = await apiFetch(`/v1/sessions?${params.toString()}`);
       const sessions: Session[] = await res.json();
-      setState((s) => ({ ...s, sessions }));
+      // Typing fires overlapping requests; only the latest may land.
+      if (seq !== sessionFetchSeq.current) return;
+      setState((s) => ({ ...s, sessions, sessionsHasMore: sessions.length >= q.limit }));
     } catch {
       // ignore
     }
   }, []);
+
+  const loadMoreSessions = useCallback(() => {
+    sessionQuery.current = {
+      ...sessionQuery.current,
+      limit: sessionQuery.current.limit + SESSION_PAGE,
+    };
+    return fetchSessions();
+  }, [fetchSessions]);
 
   // Fetch distinct labels + project_ids across the user's full session
   // history — powers the sidebar filter dropdowns so values on older
@@ -1411,6 +1437,7 @@ export function useRelay() {
     refreshAgents,
     refreshProjects,
     fetchSessions,
+    loadMoreSessions,
     fetchLabels,
     appendUserAttachment,
     stopAudio,

@@ -142,6 +142,29 @@ async def lifespan(app: FastAPI):
         await conn.execute(text(
             "ALTER TABLE sessions ALTER COLUMN project_server_id TYPE VARCHAR(256)"
         ))
+        # Session search (app/services/session_search.py): a stemmed
+        # keyword index plus a trigram index for the fuzzy fallback, both
+        # limited to the roles search covers. Postgres fills the generated
+        # column for existing rows when it's added.
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS search_tsv tsvector "
+            "GENERATED ALWAYS AS (to_tsvector('english', text_content)) STORED"
+        ))
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_messages_search_tsv ON messages "
+            "USING gin (search_tsv) WHERE role IN ('user', 'agent')"
+        ))
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_messages_text_trgm ON messages "
+            "USING gin (text_content gin_trgm_ops) WHERE role IN ('user', 'agent')"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS search_tsv tsvector "
+            "GENERATED ALWAYS AS ("
+            "setweight(to_tsvector('english', coalesce(name, '')), 'A') || "
+            "setweight(to_tsvector('english', coalesce(summary, '')), 'B')) STORED"
+        ))
     # Seed data
     await _seed_agents()
     await _seed_platform_settings()

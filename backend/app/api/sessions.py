@@ -36,6 +36,20 @@ labels_router = APIRouter(
 )
 
 
+class SearchSegmentOut(BaseModel):
+    text: str
+    hit: bool
+
+
+class SearchMatchOut(BaseModel):
+    """Why a session matched a search: a snippet of its best-matching
+    message, split into plain and highlighted runs."""
+    message_id: str
+    role: str
+    created_at: str
+    segments: list[SearchSegmentOut]
+
+
 class SessionOut(BaseModel):
     session_id: str
     agent_id: str
@@ -56,6 +70,9 @@ class SessionOut(BaseModel):
     # bound to a project. Clients resolve `project_name` via `GET /v1/projects`.
     project_id: str | None = None
     project_server_id: str | None = None
+    # Only on search results, and only when message text matched (a
+    # title/summary-only hit has no snippet).
+    match: SearchMatchOut | None = None
 
 
 class MessageOut(BaseModel):
@@ -110,11 +127,18 @@ async def get_sessions(
     user_id: str = "default",
     label: str | None = Query(None, description="Filter sessions by label name"),
     project: str | None = Query(None, description="Filter sessions by ark project_id"),
-    search: str | None = Query(None, description="Search by session name, summary, or agent name"),
+    search: str | None = Query(
+        None,
+        description="Full-text search over names, summaries, labels, agent names, and "
+        "the user's and agent's messages; results are ranked by relevance",
+    ),
+    limit: int | None = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     sessions = await list_sessions(
         db, user_id, label_filter=label, project_filter=project, search=search,
+        limit=limit, offset=offset,
     )
     return [SessionOut(**s) for s in sessions]
 

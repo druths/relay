@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.redis import cache_session_context, get_cached_context, invalidate_session_cache
@@ -212,46 +212,63 @@ async def list_sessions(
     label_filter: str | None = None,
     project_filter: str | None = None,
     search: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[dict]:
     """Return sessions with agent names and labels for display.
 
-    Default caps at 20 most-recent sessions. When any of `search`,
-    `label_filter`, or `project_filter` is set, the cap is raised to
-    500 so older sessions remain reachable.
+    With `search`, results are ranked by relevance across titles,
+    summaries, and message text (see `session_search`), and each carries
+    a `match` snippet. Otherwise they're newest first. `limit`/`offset`
+    page through either; the default page is 20 for the plain list, 50
+    for a search, and 500 for a label/project filter (older clients load
+    filtered lists in one go).
     """
-    query = (
-        select(Session, Agent.name)
-        .join(Agent, Session.agent_id == Agent.agent_id)
-        .where(Session.user_id == user_id, Session.deleted_at.is_(None))
-    )
+    if limit is None:
+        limit = 50 if search else 500 if (label_filter or project_filter) else 20
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
 
-    if label_filter:
+    matches: dict[uuid.UUID, dict | None] | None = None
+    if search and search.strip():
+        from app.services.session_search import search_sessions
+        ranked = await search_sessions(
+            db, user_id, search, label_filter=label_filter,
+            project_filter=project_filter, limit=limit, offset=offset,
+        )
+        if not ranked:
+            return []
+        matches = {r["session_id"]: r["match"] for r in ranked}
         query = (
-            query
-            .join(SessionLabel, Session.session_id == SessionLabel.session_id)
-            .join(Label, SessionLabel.label_id == Label.label_id)
-            .where(Label.name == label_filter)
+            select(Session, Agent.name)
+            .join(Agent, Session.agent_id == Agent.agent_id)
+            .where(Session.session_id.in_(list(matches)))
         )
-
-    if project_filter:
-        query = query.where(Session.project_id == project_filter)
-
-    if search:
-        pattern = f"%{search.lower()}%"
-        query = query.where(
-            or_(
-                func.lower(Session.name).like(pattern),
-                func.lower(Session.summary).like(pattern),
-                func.lower(Agent.name).like(pattern),
+    else:
+        query = (
+            select(Session, Agent.name)
+            .join(Agent, Session.agent_id == Agent.agent_id)
+            .where(Session.user_id == user_id, Session.deleted_at.is_(None))
+        )
+        if label_filter:
+            query = (
+                query
+                .join(SessionLabel, Session.session_id == SessionLabel.session_id)
+                .join(Label, SessionLabel.label_id == Label.label_id)
+                .where(Label.name == label_filter)
             )
-        )
+        if project_filter:
+            query = query.where(Session.project_id == project_filter)
+        query = query.order_by(Session.last_active.desc()).limit(limit).offset(offset)
 
-    limit = 500 if (search or label_filter or project_filter) else 20
-    query = query.order_by(Session.last_active.desc()).limit(limit)
-    result = await db.execute(query)
+    rows = (await db.execute(query)).all()
+    if matches is not None:
+        # Keep the search's relevance order.
+        order = {sid: i for i, sid in enumerate(matches)}
+        rows.sort(key=lambda row: order[row[0].session_id])
 
     sessions = []
-    for s, agent_name in result.all():
+    for s, agent_name in rows:
         labels = await get_session_labels(db, s.session_id)
         # Stringify provider_state values so the response is well-typed —
         # the client uses these (e.g. `ark` → ark session_id) for things
@@ -259,7 +276,7 @@ async def list_sessions(
         provider_state = {
             k: str(v) for k, v in (s.provider_state or {}).items() if v
         }
-        sessions.append({
+        item = {
             "session_id": str(s.session_id),
             "agent_id": str(s.agent_id),
             "agent_name": agent_name,
@@ -273,7 +290,10 @@ async def list_sessions(
             "provider_state": provider_state,
             "project_id": s.project_id,
             "project_server_id": s.project_server_id,
-        })
+        }
+        if matches is not None:
+            item["match"] = matches.get(s.session_id)
+        sessions.append(item)
     return sessions
 
 

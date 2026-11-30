@@ -789,16 +789,8 @@ struct RelayView: View {
         let filtered = relay.sessions.filter { session in
             if let filter = sidebarLabelFilter, !session.labels.contains(filter) { return false }
             if let pfilter = sidebarProjectFilter, session.projectId != pfilter { return false }
-            if !sidebarSearchQuery.isEmpty {
-                let q = sidebarSearchQuery.lowercased()
-                // Search hits name / agent / labels / project name — chips and
-                // labels share the same conceptual space.
-                var haystack = (session.name ?? "").lowercased()
-                haystack += " " + session.agentName.lowercased()
-                haystack += " " + session.labels.joined(separator: " ").lowercased()
-                if let pn = projectName(for: session) { haystack += " " + pn.lowercased() }
-                if !haystack.contains(q) { return false }
-            }
+            // Search is the server's alone: it ranks by relevance and
+            // matches message text the client never sees.
             return true
         }
 
@@ -859,7 +851,7 @@ struct RelayView: View {
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ForEach(filtered.prefix(15)) { session in
+                ForEach(filtered) { session in
                     let isActive = relay.activeSessionId == session.sessionId
                     Button {
                         Task { await relay.resumeSession(session.sessionId) }
@@ -911,7 +903,9 @@ struct RelayView: View {
                                 }
                             }
 
-                            if let summary = session.summary {
+                            if let match = session.match {
+                                SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 11)
+                            } else if let summary = session.summary {
                                 Text(summary)
                                     .font(theme.bodyFont(size: 11))
                                     .foregroundStyle(theme.textTertiary)
@@ -959,8 +953,25 @@ struct RelayView: View {
                         }
                     }
                 }
+                if relay.sessionsHasMore {
+                    loadMoreSessionsButton(fontSize: 12)
+                        .padding(.horizontal, 16)
+                }
             }
         }
+    }
+
+    private func loadMoreSessionsButton(fontSize: CGFloat) -> some View {
+        Button {
+            Task { await relay.loadMoreSessions() }
+        } label: {
+            Text("Load more")
+                .font(theme.bodyFont(size: fontSize))
+                .foregroundStyle(theme.textQuaternary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        }
+        .buttonStyle(.plain)
     }
 
     /// True when this session's agent is ark-backed. Sessions without a
@@ -1474,20 +1485,12 @@ struct RelayView: View {
                     let filteredSessions = relay.sessions.filter { session in
                         if let filter = menuLabelFilter, !session.labels.contains(filter) { return false }
                         if let pfilter = menuProjectFilter, session.projectId != pfilter { return false }
-                        if !menuSearchQuery.isEmpty {
-                            let q = menuSearchQuery.lowercased()
-                            var haystack = (session.name ?? "").lowercased()
-                            haystack += " " + session.agentName.lowercased()
-                            haystack += " " + session.labels.joined(separator: " ").lowercased()
-                            if let pn = projectName(for: session) { haystack += " " + pn.lowercased() }
-                            if !haystack.contains(q) { return false }
-                        }
                         return true
                     }
 
                     Section(header:
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Recent Sessions")
+                            Text("Sessions")
                                 .font(theme.labelFont(size: 12))
                                 .tracking(1)
                                 .foregroundStyle(theme.primary)
@@ -1524,7 +1527,7 @@ struct RelayView: View {
                                 .font(theme.bodyFont(size: 14))
                                 .foregroundStyle(theme.textQuaternary)
                         }
-                        ForEach(filteredSessions.prefix(10)) { session in
+                        ForEach(filteredSessions) { session in
                             Button(action: {
                                 showMenu = false
                                 Task { await relay.resumeSession(session.sessionId) }
@@ -1578,7 +1581,9 @@ struct RelayView: View {
                                         }
                                     }
 
-                                    if let summary = session.summary {
+                                    if let match = session.match {
+                                        SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 14)
+                                    } else if let summary = session.summary {
                                         Text(summary)
                                             .font(theme.bodyFont(size: 14))
                                             .foregroundStyle(theme.textTertiary)
@@ -1626,6 +1631,9 @@ struct RelayView: View {
                                     }
                                 }
                             }
+                        }
+                        if relay.sessionsHasMore {
+                            loadMoreSessionsButton(fontSize: 15)
                         }
                     }
                 }

@@ -53,6 +53,16 @@ export interface Session {
    * project_id across multiple ark backends. */
   project_id?: string | null;
   project_server_id?: string | null;
+  /** Search results only: the best-matching message, as plain and
+   * highlighted runs. Null when only the title/summary matched. */
+  match?: SessionSearchMatch | null;
+}
+
+export interface SessionSearchMatch {
+  message_id: string;
+  role: string;
+  created_at: string;
+  segments: { text: string; hit: boolean }[];
 }
 
 /** ark project — fetched via the Relay passthrough `GET /v1/projects`. */
