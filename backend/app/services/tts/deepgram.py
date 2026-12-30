@@ -11,6 +11,8 @@ import asyncio
 import json
 import logging
 import re
+import time
+from collections import deque
 from collections.abc import AsyncIterator
 from urllib.parse import urlencode
 
@@ -27,6 +29,8 @@ DEEPGRAM_WS_URL = "wss://api.deepgram.com"
 STREAM_SAMPLE_RATE = 24000
 # Once all text is sent, give up if Deepgram goes this long without a frame.
 STREAM_DRAIN_TIMEOUT = 15.0
+# Aura (v1) accepts at most this many Flush messages a minute.
+AURA_FLUSHES_PER_MINUTE = 20
 # Deepgram rejects speak requests over 2000 characters.
 MAX_CHARS = 1900
 
@@ -75,10 +79,13 @@ def _split_text(text: str, limit: int = MAX_CHARS) -> list[str]:
 class DeepgramTTSStream(TTSStream):
     """Deepgram's streaming speak WebSocket (v1 for Aura, v2 for Flux).
 
-    Both synthesize at sentence boundaries as text arrives, so the only
-    Flush is the one in `finish()` — which also keeps us under Aura's
-    20-flushes-per-minute limit. The end of the reply's audio is marked by
-    `Flushed` on v1 and `SpeechMetadata` on v2.
+    Flux (v2) speaks as text arrives; a Flush ends its turn, so it gets
+    only the one in `finish()`, and `SpeechMetadata` marks the end of the
+    reply's audio. Aura (v1) holds text until a Flush, so `flush()` sends
+    one when the agent pauses mid-reply (a tool call) — otherwise what it
+    said before the tool would wait for the tool to finish. Those are
+    counted so their `Flushed` replies aren't mistaken for the end of the
+    reply, which is the `Flushed` answering `finish()`.
     """
 
     sample_rate = STREAM_SAMPLE_RATE
@@ -87,9 +94,28 @@ class DeepgramTTSStream(TTSStream):
         self._ws = ws
         self._flux = flux
         self._finished = False
+        # Mid-reply Flushes whose `Flushed` hasn't arrived yet (v1 only).
+        self._pending_flushes = 0
+        # When recent Flushes were sent, for Aura's per-minute limit.
+        self._flush_times: deque[float] = deque()
 
     async def send(self, text: str) -> None:
         await self._ws.send(json.dumps({"type": "Speak", "text": text}))
+
+    async def flush(self) -> None:
+        if self._flux or self._finished:
+            return
+        now = time.monotonic()
+        while self._flush_times and now - self._flush_times[0] > 60:
+            self._flush_times.popleft()
+        # Keep headroom under the limit for `finish()`'s Flush, which
+        # must always go through or the reply's tail is never spoken.
+        if len(self._flush_times) >= AURA_FLUSHES_PER_MINUTE - 2:
+            logger.info("Deepgram stream: skipping mid-reply flush (rate limit)")
+            return
+        self._flush_times.append(now)
+        self._pending_flushes += 1
+        await self._ws.send(json.dumps({"type": "Flush"}))
 
     async def finish(self) -> None:
         await self._ws.send(json.dumps({"type": "Flush"}))
@@ -114,6 +140,10 @@ class DeepgramTTSStream(TTSStream):
             if etype == "Warning":
                 logger.warning("Deepgram stream warning: %s", event)
             elif etype == ("SpeechMetadata" if self._flux else "Flushed"):
+                if self._pending_flushes:
+                    # A mid-reply flush finished; the reply goes on.
+                    self._pending_flushes -= 1
+                    continue
                 return
 
     async def aclose(self) -> None:

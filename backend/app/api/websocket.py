@@ -38,6 +38,9 @@ router = APIRouter()
 
 # Sentence-splitting regex: split after .!? followed by whitespace, or on newlines
 _SENTENCE_RE = re.compile(r'(?<=[.!?])\s+|\n+')
+# Put on a reply's TTS queue when the agent pauses mid-reply (a tool
+# call): speak what's been sent so far without waiting for more text.
+_TTS_FLUSH = object()
 
 # Pre-compiled regex constants for TTS text normalization
 _TTS_FENCED_CODE_RE = re.compile(r'```[\s\S]*?```')
@@ -823,6 +826,24 @@ async def _handle_text(
                     )
                     tts_tasks.append(task)
 
+            elif etype == "agent_activity" and tts_provider and tts_agent:
+                # The agent stopped talking to think or use a tool. What it
+                # said just before ("Let me check that.") has no text after
+                # it until the tool returns, so the sentence splitter would
+                # hold it until then. Speak it now.
+                if tts_buffer.strip():
+                    if tts_queue is not None:
+                        tts_queue.put_nowait(tts_buffer)
+                    else:
+                        seq = tts_seq
+                        tts_seq += 1
+                        tts_tasks.append(asyncio.create_task(
+                            _synth_and_send(websocket, ws_lock, tts_provider, tts_agent, tts_buffer, seq, tts_semaphore)
+                        ))
+                tts_buffer = ""
+                if tts_queue is not None:
+                    tts_queue.put_nowait(_TTS_FLUSH)
+
             elif etype == "text_done" and tts_provider and tts_agent:
                 if tts_queue is not None:
                     if tts_buffer.strip():
@@ -940,8 +961,8 @@ async def _stream_tts_turn(
 ) -> None:
     """Speak one reply over the provider's streaming connection.
 
-    Sentences arrive on `queue` (None ends the reply) and are sent as they
-    come; PCM is forwarded as `pcm16` audio_chunks as soon as it's
+    Sentences arrive on `queue` (None ends the reply, `_TTS_FLUSH` marks a
+    mid-reply pause) and are sent as they come; PCM is forwarded as `pcm16` audio_chunks as soon as it's
     generated. Providers without streaming, or a stream that won't open,
     fall back to per-sentence MP3 so the reply is still spoken. Never
     raises: a TTS failure must not fail the turn.
@@ -971,6 +992,8 @@ async def _stream_tts_turn(
     try:
         if stream is None:
             while (text := await queue.get()) is not None:
+                if text is _TTS_FLUSH:
+                    continue  # each sentence is synthesized whole anyway
                 clean = _clean_for_tts(text)
                 if not clean:
                     continue
@@ -997,13 +1020,20 @@ async def _stream_tts_turn(
         reader = asyncio.create_task(forward_audio())
         try:
             sent_any = False
+            unflushed = False
             while (text := await queue.get()) is not None:
                 if reader.done():
                     break  # stream died; surfaced below
+                if text is _TTS_FLUSH:
+                    if unflushed:
+                        await stream.flush()
+                        unflushed = False
+                    continue
                 clean = _clean_for_tts(text, keep_end_punct=True)
                 if clean:
                     await stream.send(clean + " ")
                     sent_any = True
+                    unflushed = True
             if sent_any and not reader.done():
                 await stream.finish()
             if sent_any:

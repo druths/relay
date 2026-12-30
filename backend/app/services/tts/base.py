@@ -16,6 +16,12 @@ class TTSStream(ABC):
     async def send(self, text: str) -> None:
         """Queue more text for synthesis."""
 
+    async def flush(self) -> None:
+        """The text so far is a finished thought and nothing more is coming
+        for a while (the agent paused for a tool call): speak it now rather
+        than waiting for more. Providers that already speak as text
+        arrives don't need to do anything."""
+
     @abstractmethod
     async def finish(self) -> None:
         """No more text is coming; synthesize whatever is still queued."""
