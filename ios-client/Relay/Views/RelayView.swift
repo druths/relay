@@ -35,6 +35,12 @@ struct RelayView: View {
     @State private var sidebarSearchQuery = ""
     @State private var menuSessionSearch = ""
     @State private var menuSearchQuery = ""
+    /// Last-used tab in the iPhone session menu (`MenuTab` raw value).
+    @AppStorage("relay_menu_tab") private var menuTabRaw = "starred"
+    /// Drag-to-reorder mode for the Starred tab.
+    @State private var starredEditMode: EditMode = .inactive
+    /// iPad sidebar: Starred section collapsed.
+    @AppStorage("relay_sidebar_starred_collapsed") private var sidebarStarredCollapsed = false
     @FocusState private var sidebarSearchFocused: Bool
     /// Global Diagnostics preference: when on, every bubble shows its
     /// timestamp and agent bubbles show context-window / token usage when the
@@ -310,6 +316,13 @@ struct RelayView: View {
             menuLabel: menuLabelFilter,
             menuProject: menuProjectFilter,
         ))
+        // Home-screen shortcut for a starred session. The view model holds
+        // the request until the server confirms it, so this works before
+        // the socket is up and while the app is still coming to the
+        // foreground.
+        .onChange(of: QuickActions.shared.pendingSessionId, initial: true) { _, _ in
+            openPendingQuickAction()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .relayToggleMute)) { _ in
             relay.toggleMute()
         }
@@ -414,15 +427,52 @@ struct RelayView: View {
         }
     }
 
+    private var menuButtonIcon: some View {
+        ThemedIcon(systemName: "line.3.horizontal")
+            .font(theme.bodyFont(size: 22))
+            .foregroundStyle(theme.textSecondary)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
+    /// Tap opens the session menu; long-press (when anything is starred)
+    /// pops a quick switcher of every starred session.
+    @ViewBuilder
+    private var menuButton: some View {
+        if relay.starredSessions.isEmpty {
+            Button(action: { showMenu = true }) { menuButtonIcon }
+        } else {
+            Menu {
+                Section("Starred") {
+                    ForEach(relay.starredSessions) { session in
+                        Button {
+                            guard session.sessionId != relay.activeSessionId else { return }
+                            Task { await relay.resumeSession(session.sessionId) }
+                        } label: {
+                            Label {
+                                Text(session.name ?? session.agentName)
+                                Text(session.agentName)
+                            } icon: {
+                                Image(systemName: session.sessionId == relay.activeSessionId
+                                      ? "checkmark"
+                                      : session.hasUnread ? "circle.fill" : "star")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                menuButtonIcon
+            } primaryAction: {
+                showMenu = true
+            }
+            .accessibilityLabel("Menu")
+            .accessibilityHint("Long-press for starred sessions")
+        }
+    }
+
     private var iPhoneHeader: some View {
         HStack(spacing: 12) {
-            Button(action: { showMenu = true }) {
-                ThemedIcon(systemName: "line.3.horizontal")
-                    .font(theme.bodyFont(size: 22))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
+            menuButton
 
             StatusOrb(
                 activeSpeaker: relay.activeSpeaker,
@@ -586,6 +636,10 @@ struct RelayView: View {
                     // Agents section
                     if relay.connected {
                         sidebarAgentsSection
+                    }
+
+                    if !relay.starredSessions.isEmpty {
+                        sidebarStarredSection
                     }
 
                     // Session filters (Project + Label). Options come
@@ -852,110 +906,166 @@ struct RelayView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 ForEach(filtered) { session in
-                    let isActive = relay.activeSessionId == session.sessionId
-                    Button {
-                        Task { await relay.resumeSession(session.sessionId) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                if session.status == "processing" {
-                                    BlinkingIndicator(color: theme.primary, size: 6)
-                                } else if session.hasUnread {
-                                    StatusIndicator(color: theme.primary, size: 6)
-                                }
-                                Text(session.name ?? session.agentName)
-                                    .font(theme.bodyFont(size: 13, weight: .medium))
-                                    .foregroundStyle(isActive ? theme.successLight : theme.textSecondary)
-                                    .lineLimit(1)
-                            }
-
-                            HStack(spacing: 4) {
-                                Text(session.agentName)
-                                    .font(theme.monoFont(size: 11))
-                                    .foregroundStyle(theme.textQuaternary)
-                                Text("·")
-                                    .foregroundStyle(theme.textQuaternary)
-                                Text(session.status)
-                                    .font(theme.monoFont(size: 11))
-                                    .foregroundStyle(theme.textQuaternary)
-                            }
-
-                            if !session.labels.isEmpty || projectName(for: session) != nil {
-                                HStack(spacing: 3) {
-                                    if let pn = projectName(for: session) {
-                                        Text(pn)
-                                            .font(theme.monoFont(size: 10, weight: .medium))
-                                            .foregroundStyle(theme.success)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(theme.success.opacity(0.18))
-                                            .clipShape(Capsule())
-                                    }
-                                    ForEach(session.labels.prefix(3), id: \.self) { label in
-                                        Text(label)
-                                            .font(theme.monoFont(size: 10, weight: .medium))
-                                            .foregroundStyle(theme.primary)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(theme.primary.opacity(0.15))
-                                            .clipShape(Capsule())
-                                    }
-                                }
-                            }
-
-                            if let match = session.match {
-                                SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 11)
-                            } else if let summary = session.summary {
-                                Text(summary)
-                                    .font(theme.bodyFont(size: 11))
-                                    .foregroundStyle(theme.textTertiary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isActive ? theme.agentActive : Color.clear)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
-                            renameSessionId = session.sessionId
-                            renameText = session.name ?? ""
-                            showRenameAlert = true
-                        } label: {
-                            Label("Rename", systemImage: "pencil")
-                        }
-
-                        Button {
-                            // Prefer the ark server-side session id when
-                            // present — that's what `post_to_session` and
-                            // cron entries reference. Fall back to Relay's
-                            // own id for non-ark sessions.
-                            let id = session.providerState["ark"] ?? session.sessionId
-                            UIPasteboard.general.string = id
-                        } label: {
-                            Label("Copy Session ID", systemImage: "doc.on.doc")
-                        }
-
-                        if _sessionIsArk(session) {
-                            Button {
-                                setProjectSessionId = session.sessionId
-                            } label: {
-                                Label("Set Project…", systemImage: "folder")
-                            }
-                        }
-
-                        Button(role: .destructive) {
-                            Task { await relay.deleteSession(session.sessionId) }
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
+                    sidebarSessionRow(session, showStar: true)
                 }
                 if relay.sessionsHasMore {
                     loadMoreSessionsButton(fontSize: 12)
                         .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private func sidebarSessionRow(_ session: Session, showStar: Bool) -> some View {
+        let isActive = relay.activeSessionId == session.sessionId
+        return Button {
+            Task { await relay.resumeSession(session.sessionId) }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if session.status == "processing" {
+                        BlinkingIndicator(color: theme.primary, size: 6)
+                    } else if session.hasUnread {
+                        StatusIndicator(color: theme.primary, size: 6)
+                    }
+                    Text(session.name ?? session.agentName)
+                        .font(theme.bodyFont(size: 13, weight: .medium))
+                        .foregroundStyle(isActive ? theme.successLight : theme.textSecondary)
+                        .lineLimit(1)
+                    if showStar && session.starred {
+                        ThemedIcon(systemName: "star.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(theme.primary)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Text(session.agentName)
+                        .font(theme.monoFont(size: 11))
+                        .foregroundStyle(theme.textQuaternary)
+                    Text("·")
+                        .foregroundStyle(theme.textQuaternary)
+                    Text(session.status)
+                        .font(theme.monoFont(size: 11))
+                        .foregroundStyle(theme.textQuaternary)
+                }
+
+                if !session.labels.isEmpty || projectName(for: session) != nil {
+                    HStack(spacing: 3) {
+                        if let pn = projectName(for: session) {
+                            Text(pn)
+                                .font(theme.monoFont(size: 10, weight: .medium))
+                                .foregroundStyle(theme.success)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(theme.success.opacity(0.18))
+                                .clipShape(Capsule())
+                        }
+                        ForEach(session.labels.prefix(3), id: \.self) { label in
+                            Text(label)
+                                .font(theme.monoFont(size: 10, weight: .medium))
+                                .foregroundStyle(theme.primary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(theme.primary.opacity(0.15))
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+
+                if let match = session.match {
+                    SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 11)
+                } else if let summary = session.summary {
+                    Text(summary)
+                        .font(theme.bodyFont(size: 11))
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isActive ? theme.agentActive : Color.clear)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            starMenuButton(session.sessionId)
+
+            Button {
+                renameSessionId = session.sessionId
+                renameText = session.name ?? ""
+                showRenameAlert = true
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+
+            Button {
+                // Prefer the ark server-side session id when
+                // present — that's what `post_to_session` and
+                // cron entries reference. Fall back to Relay's
+                // own id for non-ark sessions.
+                let id = session.providerState["ark"] ?? session.sessionId
+                UIPasteboard.general.string = id
+            } label: {
+                Label("Copy Session ID", systemImage: "doc.on.doc")
+            }
+
+            if _sessionIsArk(session) {
+                Button {
+                    setProjectSessionId = session.sessionId
+                } label: {
+                    Label("Set Project…", systemImage: "folder")
+                }
+            }
+
+            Button(role: .destructive) {
+                Task { await relay.deleteSession(session.sessionId) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+    }
+
+    /// iPad sidebar: every starred session in the user's order, above the
+    /// recent list. Collapsible; drag a row onto another to reorder.
+    private var sidebarStarredSection: some View {
+        let unread = relay.starredSessions.contains { $0.hasUnread }
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { sidebarStarredCollapsed.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("STARRED")
+                        .font(theme.labelFont(size: 12))
+                        .tracking(1.5)
+                        .foregroundStyle(theme.textQuaternary)
+                    Text("\(relay.starredSessions.count)")
+                        .font(theme.monoFont(size: 11))
+                        .foregroundStyle(theme.textQuaternary)
+                    if sidebarStarredCollapsed && unread {
+                        StatusIndicator(color: theme.primary, size: 6)
+                    }
+                    Spacer()
+                    Image(systemName: sidebarStarredCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.textQuaternary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+
+            if !sidebarStarredCollapsed {
+                VStack(spacing: 2) {
+                    ForEach(relay.starredSessions) { session in
+                        sidebarSessionRow(session, showStar: false)
+                            .draggable(session.sessionId)
+                            .dropDestination(for: String.self) { ids, _ in
+                                guard let id = ids.first, id != session.sessionId else { return false }
+                                relay.moveStarred(id, onto: session.sessionId)
+                                return true
+                            }
+                    }
                 }
             }
         }
@@ -1173,6 +1283,13 @@ struct RelayView: View {
     /// before `text_input`, so by the time the connect request is
     /// parsed, active_session_id is null and the lobby fast-path
     /// picks it up.
+    private func openPendingQuickAction() {
+        guard let id = QuickActions.shared.pendingSessionId else { return }
+        QuickActions.shared.pendingSessionId = nil
+        showMenu = false
+        Task { await relay.openRequestedSession(id) }
+    }
+
     private func selectAgent(_ agent: Agent) async {
         if relay.activeSessionId != nil {
             await relay.leaveSession()
@@ -1318,6 +1435,10 @@ struct RelayView: View {
 
     private var sessionKebabMenu: some View {
         Menu {
+            if let sid = relay.activeSessionId {
+                starMenuButton(sid)
+            }
+
             Button {
                 renameSessionId = relay.activeSessionId
                 renameText = relay.sessions.first(where: { $0.sessionId == relay.activeSessionId })?.name ?? ""
@@ -1400,248 +1521,128 @@ struct RelayView: View {
 
     // MARK: - Menu Sheet (iPhone only)
 
+    private enum MenuTab: String, CaseIterable, Identifiable {
+        case starred, all
+        var id: String { rawValue }
+        var title: String { self == .starred ? "Starred" : "All" }
+        var icon: String { self == .starred ? "star.fill" : "clock" }
+    }
+
+    private var menuTab: MenuTab { MenuTab(rawValue: menuTabRaw) ?? .starred }
+
+    /// Close the menu, then run `action` once the cover has gone (a sheet
+    /// presented while the cover is still up would be hidden behind it).
+    private func openFromMenu(_ action: @escaping () -> Void) {
+        showMenu = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: action)
+    }
+
+    /// Starred sessions narrowed by a text filter (name, summary, agent,
+    /// labels) and optional label/project filters. Local: the whole
+    /// starred list is already loaded.
+    private func filteredStarred(search: String, label: String?, project: String?) -> [Session] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return relay.starredSessions.filter { s in
+            if let label, !s.labels.contains(label) { return false }
+            if let project, s.projectId != project { return false }
+            guard !q.isEmpty else { return true }
+            let fields = [s.name ?? "", s.summary ?? "", s.agentName] + s.labels
+            return fields.contains { $0.lowercased().contains(q) }
+        }
+    }
+
+    private func starMenuButton(_ sessionId: String) -> some View {
+        let starred = relay.isStarred(sessionId)
+        return Button {
+            relay.toggleStarred(sessionId)
+        } label: {
+            Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star")
+        }
+    }
+
+    private var menuTabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(MenuTab.allCases) { tab in
+                let selected = menuTab == tab
+                Button {
+                    menuTabRaw = tab.rawValue
+                    starredEditMode = .inactive
+                } label: {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            ThemedIcon(systemName: tab.icon)
+                                .font(.system(size: 14))
+                            Text(tab.title.uppercased())
+                                .font(theme.labelFont(size: 13))
+                                .tracking(1)
+                            if tab == .starred && !relay.starredSessions.isEmpty {
+                                Text("\(relay.starredSessions.count)")
+                                    .font(theme.monoFont(size: 12))
+                                    .foregroundStyle(theme.textQuaternary)
+                            }
+                        }
+                        .foregroundStyle(selected ? theme.primary : theme.textTertiary)
+                        Rectangle()
+                            .fill(selected ? theme.primary : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.border).frame(height: theme.borderWidth)
+        }
+    }
+
     private var menuSheet: some View {
         NavigationStack {
-            List {
-                Section {
-                    Button(action: {
-                        showMenu = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            showSettings = true
-                        }
-                    }) {
-                        ThemedLabel(title: "Settings", systemImage: "gearshape")
-                            .foregroundStyle(theme.textPrimary)
-                    }
-
-                    Button(action: {
-                        showMenu = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            showProjectManager = true
-                        }
-                    }) {
-                        ThemedLabel(title: "Projects", systemImage: "folder")
-                            .foregroundStyle(theme.textPrimary)
-                    }
-
-                    Button(action: {
-                        showMenu = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            showActivityLog = true
-                        }
-                    }) {
-                        ThemedLabel(title: "Activity Log", systemImage: "list.bullet.rectangle")
-                            .foregroundStyle(theme.textPrimary)
-                    }
-
-                    Button(role: .destructive, action: {
-                        showMenu = false
-                        authService.logout()
-                    }) {
-                        ThemedLabel(title: "Logout", systemImage: "rectangle.portrait.and.arrow.right")
-                            .foregroundStyle(theme.error)
+            VStack(spacing: 0) {
+                menuTabBar
+                List {
+                    menuFilterSection
+                    switch menuTab {
+                    case .starred: menuStarredSection
+                    case .all: menuAllSection
                     }
                 }
-
-                if !relay.sessions.isEmpty || menuFiltering {
-                    // Session filters (Project + Label) — same
-                    // dropdowns as the iPad sidebar. Row hides when
-                    // neither facet has values.
-                    if !relay.sessionFacets.projectIds.isEmpty
-                        || !relay.sessionFacets.labels.isEmpty
-                    {
-                        Section(header: Text("Filter").font(theme.labelFont(size: 12)).tracking(1).foregroundStyle(theme.primary)) {
-                            // Plain HStack — same rationale as the
-                            // iPad sidebar. Menu popovers clip weirdly
-                            // when nested inside a non-root scrollable.
-                            HStack(spacing: 6) {
-                                if !relay.sessionFacets.projectIds.isEmpty
-                                    || menuProjectFilter != nil
-                                {
-                                    SessionFilterMenu(
-                                        title: "Project",
-                                        options: projectFilterOptions(active: menuProjectFilter),
-                                        value: menuProjectFilter,
-                                        onChange: { menuProjectFilter = $0 },
-                                    )
-                                }
-                                if !relay.sessionFacets.labels.isEmpty
-                                    || menuLabelFilter != nil
-                                {
-                                    SessionFilterMenu(
-                                        title: "Label",
-                                        options: labelFilterOptions(active: menuLabelFilter),
-                                        value: menuLabelFilter,
-                                        onChange: { menuLabelFilter = $0 },
-                                    )
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                            .listRowBackground(Color.clear)
-                        }
-                    }
-
-                    let filteredSessions = relay.sessions.filter { session in
-                        if let filter = menuLabelFilter, !session.labels.contains(filter) { return false }
-                        if let pfilter = menuProjectFilter, session.projectId != pfilter { return false }
-                        return true
-                    }
-
-                    Section(header:
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Sessions")
-                                .font(theme.labelFont(size: 12))
-                                .tracking(1)
-                                .foregroundStyle(theme.primary)
-                            HStack(spacing: 4) {
-                                TextField("Search sessions...", text: $menuSessionSearch)
-                                    .font(theme.bodyFont(size: 16))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .textFieldStyle(.plain)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(theme.elevated)
-                                    .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius))
-                                    .onSubmit {
-                                        menuSearchQuery = menuSessionSearch
-                                    }
-                                if !menuSessionSearch.isEmpty || !menuSearchQuery.isEmpty {
-                                    Button {
-                                        menuSessionSearch = ""
-                                        menuSearchQuery = ""
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(theme.textQuaternary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    ) {
-                        // A List hides an empty section's header, which
-                        // holds the search field — always give it a row.
-                        if filteredSessions.isEmpty {
-                            Text("No matching sessions")
-                                .font(theme.bodyFont(size: 14))
-                                .foregroundStyle(theme.textQuaternary)
-                        }
-                        ForEach(filteredSessions) { session in
-                            Button(action: {
-                                showMenu = false
-                                Task { await relay.resumeSession(session.sessionId) }
-                            }) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        if session.status == "processing" {
-                                            BlinkingIndicator(color: theme.primary, size: 6)
-                                        } else if session.hasUnread {
-                                            StatusIndicator(color: theme.primary, size: 6)
-                                        }
-                                        Text(session.name ?? session.agentName)
-                                            .font(theme.bodyFont(size: 16, weight: .medium))
-                                            .foregroundStyle(theme.textSecondary)
-                                            .lineLimit(1)
-                                    }
-
-                                    HStack(spacing: 4) {
-                                        Text(session.agentName)
-                                            .font(theme.monoFont(size: 14))
-                                            .foregroundStyle(theme.textQuaternary)
-
-                                        Text("·")
-                                            .foregroundStyle(theme.textQuaternary)
-
-                                        Text(session.status)
-                                            .font(theme.monoFont(size: 14))
-                                            .foregroundStyle(theme.textQuaternary)
-                                    }
-
-                                    if !session.labels.isEmpty || projectName(for: session) != nil {
-                                        HStack(spacing: 4) {
-                                            if let pn = projectName(for: session) {
-                                                Text(pn)
-                                                    .font(theme.monoFont(size: 18, weight: .medium))
-                                                    .foregroundStyle(theme.success)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3)
-                                                    .background(theme.success.opacity(0.18))
-                                                    .clipShape(Capsule())
-                                            }
-                                            ForEach(session.labels, id: \.self) { label in
-                                                Text(label)
-                                                    .font(theme.monoFont(size: 18, weight: .medium))
-                                                    .foregroundStyle(theme.primary)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3)
-                                                    .background(theme.primary.opacity(0.15))
-                                                    .clipShape(Capsule())
-                                            }
-                                        }
-                                    }
-
-                                    if let match = session.match {
-                                        SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 14)
-                                    } else if let summary = session.summary {
-                                        Text(summary)
-                                            .font(theme.bodyFont(size: 14))
-                                            .foregroundStyle(theme.textTertiary)
-                                            .lineLimit(2)
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                            }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    Task { await relay.deleteSession(session.sessionId) }
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-
-                                Button {
-                                    renameSessionId = session.sessionId
-                                    renameText = session.name ?? ""
-                                    showMenu = false
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                        showRenameAlert = true
-                                    }
-                                } label: {
-                                    Label("Rename", systemImage: "pencil")
-                                }
-                                .tint(.blue)
-                            }
-                            .contextMenu {
-                                Button {
-                                    let id = session.providerState["ark"] ?? session.sessionId
-                                    UIPasteboard.general.string = id
-                                } label: {
-                                    Label("Copy Session ID", systemImage: "doc.on.doc")
-                                }
-                                if _sessionIsArk(session) {
-                                    Button {
-                                        setProjectSessionId = session.sessionId
-                                        // Dismiss the sheet so the dialog
-                                        // presented from the main view isn't
-                                        // hidden behind it.
-                                        showMenu = false
-                                    } label: {
-                                        Label("Set Project…", systemImage: "folder")
-                                    }
-                                }
-                            }
-                        }
-                        if relay.sessionsHasMore {
-                            loadMoreSessionsButton(fontSize: 15)
-                        }
-                    }
-                }
+                .environment(\.editMode, $starredEditMode)
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button { openFromMenu { showSettings = true } } label: {
+                            Label("Settings", systemImage: "gearshape")
+                        }
+                        Button { openFromMenu { showProjectManager = true } } label: {
+                            Label("Projects", systemImage: "folder")
+                        }
+                        Button { openFromMenu { showActivityLog = true } } label: {
+                            Label("Activity Log", systemImage: "list.bullet.rectangle")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            showMenu = false
+                            authService.logout()
+                        } label: {
+                            Label("Logout", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } label: {
+                        ThemedIcon(systemName: "gearshape")
+                            .font(theme.bodyFont(size: 18))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Settings and account")
+                }
                 ToolbarItem(placement: .principal) {
-                    Text("Menu")
+                    Text("Sessions")
                         .font(theme.headingFont(size: 18))
                         .foregroundStyle(theme.textPrimary)
                 }
@@ -1655,6 +1656,294 @@ struct RelayView: View {
             }
         }
         .background(theme.surface)
+        .onAppear {
+            // Opens on the last tab used, but never on an empty Starred.
+            if relay.starredSessions.isEmpty { menuTabRaw = MenuTab.all.rawValue }
+            starredEditMode = .inactive
+        }
+    }
+
+    /// Project + Label filters (same dropdowns as the iPad sidebar),
+    /// shared by both tabs. Hidden when neither facet has values.
+    @ViewBuilder
+    private var menuFilterSection: some View {
+        if !relay.sessionFacets.projectIds.isEmpty
+            || !relay.sessionFacets.labels.isEmpty
+        {
+            Section(header: Text("Filter").font(theme.labelFont(size: 12)).tracking(1).foregroundStyle(theme.primary)) {
+                // Plain HStack — same rationale as the iPad sidebar. Menu
+                // popovers clip weirdly when nested inside a non-root
+                // scrollable.
+                HStack(spacing: 6) {
+                    if !relay.sessionFacets.projectIds.isEmpty
+                        || menuProjectFilter != nil
+                    {
+                        SessionFilterMenu(
+                            title: "Project",
+                            options: projectFilterOptions(active: menuProjectFilter),
+                            value: menuProjectFilter,
+                            onChange: { menuProjectFilter = $0 },
+                        )
+                    }
+                    if !relay.sessionFacets.labels.isEmpty
+                        || menuLabelFilter != nil
+                    {
+                        SessionFilterMenu(
+                            title: "Label",
+                            options: labelFilterOptions(active: menuLabelFilter),
+                            value: menuLabelFilter,
+                            onChange: { menuLabelFilter = $0 },
+                        )
+                    }
+                    Spacer(minLength: 0)
+                }
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+        }
+    }
+
+    private func menuSearchField(placeholder: String) -> some View {
+        HStack(spacing: 4) {
+            TextField(placeholder, text: $menuSessionSearch)
+                .font(theme.bodyFont(size: 16))
+                .foregroundStyle(theme.textSecondary)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(theme.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius))
+                .onSubmit {
+                    menuSearchQuery = menuSessionSearch
+                }
+            if !menuSessionSearch.isEmpty || !menuSearchQuery.isEmpty {
+                Button {
+                    menuSessionSearch = ""
+                    menuSearchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(theme.textQuaternary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// Starred tab: every starred session in the user's order, filtered
+    /// as you type. "Reorder" switches the list into drag mode — only
+    /// when unfiltered, since a move inside a filtered list is ambiguous.
+    @ViewBuilder
+    private var menuStarredSection: some View {
+        let shown = filteredStarred(
+            search: menuSessionSearch, label: menuLabelFilter, project: menuProjectFilter,
+        )
+        let filtering = shown.count != relay.starredSessions.count
+            || !menuSessionSearch.trimmingCharacters(in: .whitespaces).isEmpty
+        Section(header:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Starred")
+                        .font(theme.labelFont(size: 12))
+                        .tracking(1)
+                        .foregroundStyle(theme.primary)
+                    Spacer()
+                    if relay.starredSessions.count > 1 && !filtering {
+                        Button {
+                            withAnimation {
+                                starredEditMode = starredEditMode.isEditing ? .inactive : .active
+                            }
+                        } label: {
+                            Text(starredEditMode.isEditing ? "Done" : "Reorder")
+                                .font(theme.bodyFont(size: 14, weight: .medium))
+                                .foregroundStyle(theme.primary)
+                                .textCase(nil)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if !relay.starredSessions.isEmpty {
+                    menuSearchField(placeholder: "Filter starred...")
+                }
+            }
+        ) {
+            if relay.starredSessions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No starred sessions yet")
+                        .font(theme.bodyFont(size: 15, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                    Text("In All, swipe right on a session or long-press it to star it. Long-press the menu button to jump to a starred session; the first four also appear when you long-press the app icon.")
+                        .font(theme.bodyFont(size: 14))
+                        .foregroundStyle(theme.textTertiary)
+                }
+                .padding(.vertical, 4)
+            } else if shown.isEmpty {
+                Text("No matching starred sessions")
+                    .font(theme.bodyFont(size: 14))
+                    .foregroundStyle(theme.textQuaternary)
+            }
+            ForEach(shown) { session in
+                menuSessionRow(session, showStar: false)
+            }
+            .onMove(perform: filtering ? nil : { from, to in
+                relay.moveStarred(fromOffsets: from, toOffset: to)
+            })
+        }
+    }
+
+    /// All tab: every session, newest first, paged; a search (on return)
+    /// is ranked by the server across message text.
+    @ViewBuilder
+    private var menuAllSection: some View {
+        let filteredSessions = relay.sessions.filter { session in
+            if let filter = menuLabelFilter, !session.labels.contains(filter) { return false }
+            if let pfilter = menuProjectFilter, session.projectId != pfilter { return false }
+            return true
+        }
+        Section(header:
+            VStack(alignment: .leading, spacing: 6) {
+                Text("All sessions")
+                    .font(theme.labelFont(size: 12))
+                    .tracking(1)
+                    .foregroundStyle(theme.primary)
+                menuSearchField(placeholder: "Search sessions...")
+            }
+        ) {
+            // A List hides an empty section's header, which holds the
+            // search field — always give it a row.
+            if filteredSessions.isEmpty {
+                Text(relay.sessions.isEmpty && !menuFiltering ? "No sessions yet" : "No matching sessions")
+                    .font(theme.bodyFont(size: 14))
+                    .foregroundStyle(theme.textQuaternary)
+            }
+            ForEach(filteredSessions) { session in
+                menuSessionRow(session, showStar: true)
+            }
+            if relay.sessionsHasMore {
+                loadMoreSessionsButton(fontSize: 15)
+            }
+        }
+    }
+
+    private func menuSessionRow(_ session: Session, showStar: Bool) -> some View {
+        Button(action: {
+            showMenu = false
+            Task { await relay.resumeSession(session.sessionId) }
+        }) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if session.status == "processing" {
+                        BlinkingIndicator(color: theme.primary, size: 6)
+                    } else if session.hasUnread {
+                        StatusIndicator(color: theme.primary, size: 6)
+                    }
+                    Text(session.name ?? session.agentName)
+                        .font(theme.bodyFont(size: 16, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                    if showStar && session.starred {
+                        ThemedIcon(systemName: "star.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(theme.primary)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Text(session.agentName)
+                        .font(theme.monoFont(size: 14))
+                        .foregroundStyle(theme.textQuaternary)
+
+                    Text("·")
+                        .foregroundStyle(theme.textQuaternary)
+
+                    Text(session.status)
+                        .font(theme.monoFont(size: 14))
+                        .foregroundStyle(theme.textQuaternary)
+                }
+
+                if !session.labels.isEmpty || projectName(for: session) != nil {
+                    HStack(spacing: 4) {
+                        if let pn = projectName(for: session) {
+                            Text(pn)
+                                .font(theme.monoFont(size: 18, weight: .medium))
+                                .foregroundStyle(theme.success)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(theme.success.opacity(0.18))
+                                .clipShape(Capsule())
+                        }
+                        ForEach(session.labels, id: \.self) { label in
+                            Text(label)
+                                .font(theme.monoFont(size: 18, weight: .medium))
+                                .foregroundStyle(theme.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(theme.primary.opacity(0.15))
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+
+                if let match = session.match {
+                    SessionMatchSnippet(match: match, agentName: session.agentName, fontSize: 14)
+                } else if let summary = session.summary {
+                    Text(summary)
+                        .font(theme.bodyFont(size: 14))
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            let starred = relay.isStarred(session.sessionId)
+            Button {
+                relay.toggleStarred(session.sessionId)
+            } label: {
+                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star.fill")
+            }
+            .tint(.yellow)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                Task { await relay.deleteSession(session.sessionId) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+
+            Button {
+                renameSessionId = session.sessionId
+                renameText = session.name ?? ""
+                showMenu = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    showRenameAlert = true
+                }
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            starMenuButton(session.sessionId)
+            Button {
+                let id = session.providerState["ark"] ?? session.sessionId
+                UIPasteboard.general.string = id
+            } label: {
+                Label("Copy Session ID", systemImage: "doc.on.doc")
+            }
+            if _sessionIsArk(session) {
+                Button {
+                    setProjectSessionId = session.sessionId
+                    // Dismiss the sheet so the dialog
+                    // presented from the main view isn't
+                    // hidden behind it.
+                    showMenu = false
+                } label: {
+                    Label("Set Project…", systemImage: "folder")
+                }
+            }
+        }
     }
 
     // MARK: - Label Editor Sheet

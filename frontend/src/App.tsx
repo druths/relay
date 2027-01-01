@@ -15,7 +15,7 @@ import { CreateChatDialog } from "./components/CreateChatDialog";
 import { EndpointCheckDialog } from "./components/EndpointCheckDialog";
 import { SetProjectDialog } from "./components/SetProjectDialog";
 import { copyToClipboard } from "./utils/clipboard";
-import type { Agent } from "./types";
+import type { Agent, Session } from "./types";
 import { FileEditorTab } from "./components/FileEditorTab";
 import { UploadProgressStrip } from "./components/UploadProgressStrip";
 import { LiveModeControls } from "./components/LiveModeControls";
@@ -51,6 +51,15 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
   // Session whose "Copy Session ID" row just flashed. Cleared on a
   // timer so the row's label reverts from "Copied" back to normal.
   const [copiedSessionId, setCopiedSessionId] = useState<string | null>(null);
+  const [starredCollapsed, setStarredCollapsed] = useState(
+    () => localStorage.getItem("relay_sidebar_starred_collapsed") === "1",
+  );
+  const toggleStarredCollapsed = () => {
+    setStarredCollapsed((c) => {
+      localStorage.setItem("relay_sidebar_starred_collapsed", c ? "0" : "1");
+      return !c;
+    });
+  };
   const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [sessionSearch, setSessionSearch] = useState("");
@@ -393,10 +402,11 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
   }, []);
 
   // Close menu when clicking outside
-  const menuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const handler = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      // Rows live in two lists (Starred and Sessions); a press anywhere
+      // outside both closes the open menu.
+      if (!(e.target as Element | null)?.closest?.("[data-session-list]")) {
         setMenuOpenId(null);
         setConfirmingDeleteId(null);
       }
@@ -435,6 +445,259 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
       relay.updateSessionLabels(relay.activeSessionId, newLabels);
     }
   }, [relay]);
+
+  // One sidebar row. `list` keys the row's menu/rename state, since a
+  // starred session appears in both the Starred and Sessions lists.
+  // `showStar` keeps a starred row's star visible without hover.
+  const renderSessionRow = (s: Session, list: "starred" | "all", showStar: boolean) => {
+    const rowKey = `${list}:${s.session_id}`;
+    return (
+    <div key={rowKey} className="group relative">
+      {renamingId === rowKey ? (
+        <form
+          onSubmit={(e) => { e.preventDefault(); handleRenameSubmit(s.session_id); }}
+          className="px-3 py-2"
+        >
+          <input
+            autoFocus
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            onBlur={() => handleRenameSubmit(s.session_id)}
+            onKeyDown={(e) => { if (e.key === "Escape") { setRenamingId(null); setRenameValue(""); } }}
+            className="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-sm
+                       text-gray-200 focus:outline-none focus:border-blue-500"
+            placeholder="Session name..."
+          />
+        </form>
+      ) : (
+        <button
+          onClick={() => { setMenuOpenId(null); relay.resumeSession(s.session_id); }}
+          className={`w-full text-left px-3 py-2 pr-14 rounded-lg text-sm transition-colors ${
+            relay.activeSessionId === s.session_id
+              ? "bg-emerald-900/40 text-emerald-300 ring-1 ring-emerald-800 session-active"
+              : "hover:bg-gray-800 text-gray-300"
+          }`}
+        >
+          <div className="font-medium flex items-center gap-2">
+            {s.status === "processing" ? (
+              <span className="w-2 h-2 rounded-full flex-shrink-0 status-dot session-processing-dot bg-amber-500" />
+            ) : s.has_unread ? (
+              <span className="w-2 h-2 rounded-full bg-blue-500 flex-shrink-0 status-dot" />
+            ) : null}
+            {s.name || s.agent_name}
+          </div>
+          <div className="text-xs text-gray-500">
+            {s.agent_name} &middot; {s.status}
+          </div>
+          {((s.labels && s.labels.length > 0) || projectNameOf(s.project_id)) && (
+            <div className="flex flex-wrap gap-1 mt-1">
+              {projectNameOf(s.project_id) && (
+                <span
+                  className="text-[10px] px-1.5 py-0 rounded-full
+                             bg-blue-900/40 border border-blue-800/60 text-blue-300"
+                  title="Project"
+                >
+                  {projectNameOf(s.project_id)}
+                </span>
+              )}
+              {s.labels?.map((label) => (
+                <span
+                  key={label}
+                  className="text-[10px] px-1.5 py-0 rounded-full bg-gray-800 text-gray-500"
+                >
+                  {label}
+                </span>
+              ))}
+            </div>
+          )}
+          {s.match ? (
+            <div className="text-xs text-gray-500 mt-0.5 line-clamp-3 session-match">
+              <span className="text-gray-600">{s.match.role === "user" ? "You: " : `${s.agent_name}: `}</span>
+              {s.match.segments.map((seg, i) =>
+                seg.hit ? (
+                  <mark key={i} className="session-match-hit">{seg.text}</mark>
+                ) : (
+                  <span key={i}>{seg.text}</span>
+                ),
+              )}
+            </div>
+          ) : s.summary && (
+            <div className="text-xs text-gray-600 mt-0.5 line-clamp-2">
+              {s.summary}
+            </div>
+          )}
+        </button>
+      )}
+
+      {/* Kebab menu */}
+      {renamingId !== rowKey && (
+        <button
+          onClick={(e) => { e.stopPropagation(); relay.setStarred(s.session_id, !s.starred); }}
+          className={`absolute right-8 top-3 p-0.5 rounded transition-opacity session-star ${
+            s.starred && showStar
+              ? "opacity-100 session-star-on"
+              : "opacity-0 group-hover:opacity-100 text-gray-600 hover:text-gray-400"
+          } ${s.starred ? "session-star-on" : ""}`}
+          title={s.starred ? "Unstar" : "Star"}
+          aria-label={s.starred ? "Unstar session" : "Star session"}
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 24 24"
+               fill={s.starred ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2"
+               strokeLinejoin="round">
+            <path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" />
+          </svg>
+        </button>
+      )}
+
+      {renamingId !== rowKey && (
+        <div className="absolute right-2 top-3">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpenId(menuOpenId === rowKey ? null : s.session_id);
+              setConfirmingDeleteId(null);
+            }}
+            className="opacity-0 group-hover:opacity-100 transition-opacity
+                       text-gray-600 hover:text-gray-400 p-0.5 rounded"
+            title="Session options"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 16 16" fill="currentColor">
+              <circle cx="8" cy="3" r="1.5" />
+              <circle cx="8" cy="8" r="1.5" />
+              <circle cx="8" cy="13" r="1.5" />
+            </svg>
+          </button>
+
+          {menuOpenId === rowKey && (
+            <div className="absolute right-0 top-6 z-50 bg-gray-800 border border-gray-700
+                            rounded-lg shadow-lg py-1 w-44 dropdown-menu">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  relay.setStarred(s.session_id, !s.starred);
+                  setMenuOpenId(null);
+                }}
+                className="w-full text-left px-3 py-1.5 text-sm text-gray-300
+                           hover:bg-gray-700 transition-colors"
+              >
+                {s.starred ? "Unstar" : "Star"}
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenamingId(rowKey);
+                  setRenameValue(s.name || "");
+                  setMenuOpenId(null);
+                }}
+                className="w-full text-left px-3 py-1.5 text-sm text-gray-300
+                           hover:bg-gray-700 transition-colors"
+              >
+                Rename
+              </button>
+              <button
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  // For ark sessions, copy the ark server-side
+                  // session id (useful for cron entries and
+                  // `post_to_session`). Otherwise fall back to
+                  // Relay's internal id.
+                  const id =
+                    s.provider_state?.ark ?? s.session_id;
+                  const ok = await copyToClipboard(id);
+                  if (ok) {
+                    // Flash "Copied" for a beat before closing
+                    // so the user actually sees the feedback —
+                    // otherwise the menu vanishes and the button
+                    // looks like it did nothing.
+                    setCopiedSessionId(s.session_id);
+                    setTimeout(() => {
+                      setCopiedSessionId(null);
+                      setMenuOpenId(null);
+                    }, 800);
+                  } else {
+                    setMenuOpenId(null);
+                  }
+                }}
+                className="w-full text-left px-3 py-1.5 text-sm text-gray-300
+                           hover:bg-gray-700 transition-colors"
+              >
+                {copiedSessionId === s.session_id ? "Copied ✓" : "Copy Session ID"}
+              </button>
+              {/* Only ark sessions have a project concept —
+                  hide the item entirely for non-ark rows so
+                  users aren't left wondering why it's
+                  disabled. */}
+              {relay.agents.find((a) => a.agent_id === s.agent_id)?.llm_provider === "ark" && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSettingProjectSessionId(s.session_id);
+                    setMenuOpenId(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 text-sm text-gray-300
+                             hover:bg-gray-700 transition-colors"
+                >
+                  Set project…
+                </button>
+              )}
+              {confirmingDeleteId === rowKey ? (
+                <div className="px-3 py-1.5 flex items-center gap-2">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      relay.deleteSession(s.session_id);
+                      setMenuOpenId(null);
+                      setConfirmingDeleteId(null);
+                    }}
+                    className="text-xs text-red-400 hover:text-red-300 font-medium"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmingDeleteId(null);
+                    }}
+                    className="text-xs text-gray-500 hover:text-gray-300"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmingDeleteId(rowKey);
+                  }}
+                  className="w-full text-left px-3 py-1.5 text-sm text-red-400
+                             hover:bg-gray-700 transition-colors"
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+    );
+  };
+
+  // Drag-to-reorder for the Starred list: the row being dragged, and
+  // the row it's hovering over (drawn with a drop line).
+  const [dragStarId, setDragStarId] = useState<string | null>(null);
+  const [dragOverStarId, setDragOverStarId] = useState<string | null>(null);
+  const dropStarred = (targetId: string) => {
+    const ids = relay.starredSessions.map((x) => x.session_id);
+    const from = dragStarId ? ids.indexOf(dragStarId) : -1;
+    const to = ids.indexOf(targetId);
+    setDragStarId(null);
+    setDragOverStarId(null);
+    if (from < 0 || to < 0 || from === to) return;
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    relay.reorderStarred(ids);
+  };
 
   return (
     <div
@@ -523,6 +786,60 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
           />
         )}
 
+        {/* Starred sessions: all of them, in the user's order. Pinned
+            above the filters (which apply to the Sessions list only).
+            Collapsible; drag a row onto another to reorder. */}
+        {relay.connected && relay.starredSessions.length > 0 && (
+          <div className="space-y-2">
+            <button
+              onClick={toggleStarredCollapsed}
+              className="w-full flex items-center gap-2 px-1 text-left"
+              aria-expanded={!starredCollapsed}
+            >
+              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wider section-label">
+                Starred
+              </h3>
+              <span className="text-xs text-gray-600">{relay.starredSessions.length}</span>
+              {starredCollapsed && relay.starredSessions.some((x) => x.has_unread) && (
+                <span className="w-2 h-2 rounded-full bg-blue-500 flex-shrink-0 status-dot" />
+              )}
+              <span className="ml-auto text-gray-600 text-xs">{starredCollapsed ? "▸" : "▾"}</span>
+            </button>
+            {!starredCollapsed && (
+              <div className="space-y-1" data-session-list>
+                {relay.starredSessions.map((s) => (
+                  <div
+                    key={s.session_id}
+                    draggable={renamingId !== `starred:${s.session_id}`}
+                    onDragStart={(e) => {
+                      setDragStarId(s.session_id);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", s.session_id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!dragStarId) return;
+                      e.preventDefault();
+                      if (dragOverStarId !== s.session_id) setDragOverStarId(s.session_id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverStarId === s.session_id) setDragOverStarId(null);
+                    }}
+                    onDrop={(e) => { e.preventDefault(); dropStarred(s.session_id); }}
+                    onDragEnd={() => { setDragStarId(null); setDragOverStarId(null); }}
+                    className={`rounded-lg ${dragStarId === s.session_id ? "opacity-40" : ""} ${
+                      dragOverStarId === s.session_id && dragStarId !== s.session_id
+                        ? "session-drop-target"
+                        : ""
+                    }`}
+                  >
+                    {renderSessionRow(s, "starred", false)}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Session filters. Two compact dropdowns — Project + Label —
             each pulling from the set of values actually in use across
             the loaded session list. Only rendered when there's
@@ -589,207 +906,8 @@ function RelayApp({ onLogout }: { onLogout: () => void }) {
                 No sessions match.
               </div>
             )}
-            <div className="space-y-1" ref={menuRef}>
-              {filteredSessions.map((s) => (
-                <div key={s.session_id} className="group relative">
-                  {renamingId === s.session_id ? (
-                    <form
-                      onSubmit={(e) => { e.preventDefault(); handleRenameSubmit(s.session_id); }}
-                      className="px-3 py-2"
-                    >
-                      <input
-                        autoFocus
-                        value={renameValue}
-                        onChange={(e) => setRenameValue(e.target.value)}
-                        onBlur={() => handleRenameSubmit(s.session_id)}
-                        onKeyDown={(e) => { if (e.key === "Escape") { setRenamingId(null); setRenameValue(""); } }}
-                        className="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-sm
-                                   text-gray-200 focus:outline-none focus:border-blue-500"
-                        placeholder="Session name..."
-                      />
-                    </form>
-                  ) : (
-                    <button
-                      onClick={() => { setMenuOpenId(null); relay.resumeSession(s.session_id); }}
-                      className={`w-full text-left px-3 py-2 pr-8 rounded-lg text-sm transition-colors ${
-                        relay.activeSessionId === s.session_id
-                          ? "bg-emerald-900/40 text-emerald-300 ring-1 ring-emerald-800 session-active"
-                          : "hover:bg-gray-800 text-gray-300"
-                      }`}
-                    >
-                      <div className="font-medium flex items-center gap-2">
-                        {s.status === "processing" ? (
-                          <span className="w-2 h-2 rounded-full flex-shrink-0 status-dot session-processing-dot bg-amber-500" />
-                        ) : s.has_unread ? (
-                          <span className="w-2 h-2 rounded-full bg-blue-500 flex-shrink-0 status-dot" />
-                        ) : null}
-                        {s.name || s.agent_name}
-                      </div>
-                      <div className="text-xs text-gray-500">
-                        {s.agent_name} &middot; {s.status}
-                      </div>
-                      {((s.labels && s.labels.length > 0) || projectNameOf(s.project_id)) && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {projectNameOf(s.project_id) && (
-                            <span
-                              className="text-[10px] px-1.5 py-0 rounded-full
-                                         bg-blue-900/40 border border-blue-800/60 text-blue-300"
-                              title="Project"
-                            >
-                              {projectNameOf(s.project_id)}
-                            </span>
-                          )}
-                          {s.labels?.map((label) => (
-                            <span
-                              key={label}
-                              className="text-[10px] px-1.5 py-0 rounded-full bg-gray-800 text-gray-500"
-                            >
-                              {label}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      {s.match ? (
-                        <div className="text-xs text-gray-500 mt-0.5 line-clamp-3 session-match">
-                          <span className="text-gray-600">{s.match.role === "user" ? "You: " : `${s.agent_name}: `}</span>
-                          {s.match.segments.map((seg, i) =>
-                            seg.hit ? (
-                              <mark key={i} className="session-match-hit">{seg.text}</mark>
-                            ) : (
-                              <span key={i}>{seg.text}</span>
-                            ),
-                          )}
-                        </div>
-                      ) : s.summary && (
-                        <div className="text-xs text-gray-600 mt-0.5 line-clamp-2">
-                          {s.summary}
-                        </div>
-                      )}
-                    </button>
-                  )}
-
-                  {/* Kebab menu */}
-                  {renamingId !== s.session_id && (
-                    <div className="absolute right-2 top-3">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setMenuOpenId(menuOpenId === s.session_id ? null : s.session_id);
-                          setConfirmingDeleteId(null);
-                        }}
-                        className="opacity-0 group-hover:opacity-100 transition-opacity
-                                   text-gray-600 hover:text-gray-400 p-0.5 rounded"
-                        title="Session options"
-                      >
-                        <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 16 16" fill="currentColor">
-                          <circle cx="8" cy="3" r="1.5" />
-                          <circle cx="8" cy="8" r="1.5" />
-                          <circle cx="8" cy="13" r="1.5" />
-                        </svg>
-                      </button>
-
-                      {menuOpenId === s.session_id && (
-                        <div className="absolute right-0 top-6 z-50 bg-gray-800 border border-gray-700
-                                        rounded-lg shadow-lg py-1 w-44 dropdown-menu">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setRenamingId(s.session_id);
-                              setRenameValue(s.name || "");
-                              setMenuOpenId(null);
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-sm text-gray-300
-                                       hover:bg-gray-700 transition-colors"
-                          >
-                            Rename
-                          </button>
-                          <button
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              // For ark sessions, copy the ark server-side
-                              // session id (useful for cron entries and
-                              // `post_to_session`). Otherwise fall back to
-                              // Relay's internal id.
-                              const id =
-                                s.provider_state?.ark ?? s.session_id;
-                              const ok = await copyToClipboard(id);
-                              if (ok) {
-                                // Flash "Copied" for a beat before closing
-                                // so the user actually sees the feedback —
-                                // otherwise the menu vanishes and the button
-                                // looks like it did nothing.
-                                setCopiedSessionId(s.session_id);
-                                setTimeout(() => {
-                                  setCopiedSessionId(null);
-                                  setMenuOpenId(null);
-                                }, 800);
-                              } else {
-                                setMenuOpenId(null);
-                              }
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-sm text-gray-300
-                                       hover:bg-gray-700 transition-colors"
-                          >
-                            {copiedSessionId === s.session_id ? "Copied ✓" : "Copy Session ID"}
-                          </button>
-                          {/* Only ark sessions have a project concept —
-                              hide the item entirely for non-ark rows so
-                              users aren't left wondering why it's
-                              disabled. */}
-                          {relay.agents.find((a) => a.agent_id === s.agent_id)?.llm_provider === "ark" && (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSettingProjectSessionId(s.session_id);
-                                setMenuOpenId(null);
-                              }}
-                              className="w-full text-left px-3 py-1.5 text-sm text-gray-300
-                                         hover:bg-gray-700 transition-colors"
-                            >
-                              Set project…
-                            </button>
-                          )}
-                          {confirmingDeleteId === s.session_id ? (
-                            <div className="px-3 py-1.5 flex items-center gap-2">
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  relay.deleteSession(s.session_id);
-                                  setMenuOpenId(null);
-                                  setConfirmingDeleteId(null);
-                                }}
-                                className="text-xs text-red-400 hover:text-red-300 font-medium"
-                              >
-                                Confirm
-                              </button>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmingDeleteId(null);
-                                }}
-                                className="text-xs text-gray-500 hover:text-gray-300"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setConfirmingDeleteId(s.session_id);
-                              }}
-                              className="w-full text-left px-3 py-1.5 text-sm text-red-400
-                                         hover:bg-gray-700 transition-colors"
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
+            <div className="space-y-1" data-session-list>
+              {filteredSessions.map((s) => renderSessionRow(s, "all", true))}
             </div>
             {relay.sessionsHasMore && (
               <button

@@ -14,6 +14,7 @@ enum WebSocketEvent {
     case sessionLabelsUpdated(SessionLabelsUpdatedPayload)
     case sessionDeleted(SessionDeletedPayload)
     case sessionUnread(SessionUnreadPayload)
+    case starredSessions(StarredSessionsPayload)
     case sessionStatus(SessionStatusPayload)
     case textStart(TextStartPayload)
     case textDelta(TextDeltaPayload)
@@ -179,6 +180,16 @@ struct SessionLeftPayload: Codable, Sendable {
     }
 }
 
+
+/// The user's starred session IDs, in their order. Sent whenever a star
+/// or the order changes on any client.
+struct StarredSessionsPayload: Codable {
+    let sessionIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case sessionIds = "session_ids"
+    }
+}
 
 struct SessionUnreadPayload: Codable {
     let sessionId: String
@@ -548,6 +559,8 @@ extension WebSocketEvent {
                 return .sessionDeleted(try decoder.decode(SessionDeletedPayload.self, from: payloadData))
             case "session_unread":
                 return .sessionUnread(try decoder.decode(SessionUnreadPayload.self, from: payloadData))
+            case "starred_sessions":
+                return .starredSessions(try decoder.decode(StarredSessionsPayload.self, from: payloadData))
             case "session_status":
                 return .sessionStatus(try decoder.decode(SessionStatusPayload.self, from: payloadData))
             case "text_start":

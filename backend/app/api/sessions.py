@@ -18,7 +18,9 @@ from app.services.conversation_manager import (
     list_sessions,
     list_user_labels,
     rename_session,
+    reorder_starred_sessions,
     set_session_labels,
+    set_session_starred,
 )
 
 from app.api.auth import get_current_user
@@ -61,6 +63,7 @@ class SessionOut(BaseModel):
     summary: str | None = None
     labels: list[str] = []
     has_unread: bool = False
+    starred: bool = False
     # External-system session identifiers, keyed by provider. For ark this
     # is the server-side session id that tools like `post_to_session` and
     # cron entries reference.
@@ -100,6 +103,29 @@ class SessionProjectIn(BaseModel):
     project_id: str | None = None
 
 
+class SessionStarIn(BaseModel):
+    starred: bool
+
+
+class StarredOrderIn(BaseModel):
+    session_ids: list[str]
+
+
+class StarredOrderOut(BaseModel):
+    """The user's starred session IDs, in their order."""
+    session_ids: list[str]
+
+
+async def _broadcast_starred(user_id: str, session_ids: list[str]) -> None:
+    """Tell every connected client the new starred order, so a star set
+    on one device shows up on the others without a refetch."""
+    from app.api.websocket import _broadcast_to_user
+    await _broadcast_to_user(user_id, {
+        "type": "starred_sessions",
+        "payload": {"session_ids": session_ids},
+    })
+
+
 class LabelOut(BaseModel):
     label_id: str
     name: str
@@ -132,15 +158,47 @@ async def get_sessions(
         description="Full-text search over names, summaries, labels, agent names, and "
         "the user's and agent's messages; results are ranked by relevance",
     ),
+    starred: bool = Query(
+        False, description="Only starred sessions, in the user's order",
+    ),
     limit: int | None = Query(None, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     sessions = await list_sessions(
         db, user_id, label_filter=label, project_filter=project, search=search,
-        limit=limit, offset=offset,
+        limit=limit, offset=offset, starred=starred,
     )
     return [SessionOut(**s) for s in sessions]
+
+
+@router.put("/starred", response_model=StarredOrderOut)
+async def reorder_starred_endpoint(
+    body: StarredOrderIn,
+    user_id: str = "default",
+    db: AsyncSession = Depends(get_db),
+):
+    """Set the order of the starred list. Unknown or unstarred IDs are
+    ignored; starred sessions left out keep their place after the rest."""
+    ids = await reorder_starred_sessions(db, user_id, body.session_ids)
+    await _broadcast_starred(user_id, ids)
+    return StarredOrderOut(session_ids=ids)
+
+
+@router.put("/{session_id}/star", response_model=StarredOrderOut)
+async def star_session_endpoint(
+    session_id: uuid.UUID,
+    body: SessionStarIn,
+    user_id: str = "default",
+    db: AsyncSession = Depends(get_db),
+):
+    """Star (added at the end of the list) or unstar a session. Returns
+    the new starred order."""
+    ids = await set_session_starred(db, user_id, session_id, body.starred)
+    if ids is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    await _broadcast_starred(user_id, ids)
+    return StarredOrderOut(session_ids=ids)
 
 
 class SessionCreateIn(BaseModel):
@@ -229,6 +287,7 @@ async def rename_session_endpoint(
         name=session.name,
         summary=session.summary,
         labels=labels,
+        starred=session.star_position is not None,
         project_id=session.project_id,
         project_server_id=session.project_server_id,
     )

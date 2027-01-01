@@ -17,6 +17,16 @@ final class RelayViewModel {
     var sessionMessages: [Message] = []
     var agents: [Agent] = []
     var sessions: [Session] = []
+    /// Every starred session, in the user's order. Loaded separately from
+    /// `sessions` (which is paged by recency) so old favorites show up.
+    var starredSessions: [Session] = []
+    /// A session the user asked to open from outside the app (home-screen
+    /// shortcut) that the server hasn't confirmed yet. Reconnect and
+    /// resync open it in place of the previous session — the shortcut
+    /// usually lands while the app is still coming back from the
+    /// background, just before those run. Cleared on `sessionEntered` for
+    /// it, or `sessionLeft` (it no longer exists).
+    private(set) var requestedSessionId: String?
     var allLabels: [String] = []
 
     /// Distinct labels + project_ids in use across ALL of the user's
@@ -239,9 +249,16 @@ final class RelayViewModel {
             }
         }
 
+        // A shortcut that launched the app asked for a session before we
+        // were connected: open it now. (Reconnect resumes it itself.)
+        if reconnectTask == nil, let sessionId = requestedSessionId {
+            await resumeSession(sessionId)
+        }
+
         // Fetch initial data
         await refreshAgents()
         await fetchSessions()
+        await fetchStarredSessions()
         await fetchLabels()
         await fetchSessionFacets()
         await fetchProjects()
@@ -262,6 +279,7 @@ final class RelayViewModel {
         lobbyMessages = []
         sessionMessages = []
         sessions = []
+        starredSessions = []
         fileTreeExpanded = [:]
         status = "idle"
         activeSpeaker = "operator"
@@ -280,7 +298,9 @@ final class RelayViewModel {
 
     private func performReconnect() async {
         suppressNextGreeting = true
-        let previousSessionId = activeSessionId  // capture before connect() runs
+        // Capture before connect() runs. A shortcut's session wins over
+        // the one we were in.
+        let previousSessionId = requestedSessionId ?? activeSessionId
         let wasLiveMode = isLiveMode             // capture before connect() runs
         ActivityLog.shared.add("reconnect_started", context: [
             "session_id": previousSessionId as Any,
@@ -321,6 +341,7 @@ final class RelayViewModel {
             "in_live_mode": isLiveMode,
         ])
         await fetchSessions()
+        await fetchStarredSessions()
         await fetchSessionFacets()
         // Note: unlike `reconnect()`, this path reuses the EXISTING
         // WS. The backend only sends its operator greeting on fresh
@@ -330,7 +351,23 @@ final class RelayViewModel {
         // arrives to clear it (we're already in-session), and if
         // we're in live mode the flag then survives into subsequent
         // turns, silently dropping their audio_start events.
-        if let sessionId = activeSessionId {
+        if let sessionId = requestedSessionId ?? activeSessionId {
+            await resumeSession(sessionId)
+        }
+    }
+
+    /// Open a session on request from outside the app (home-screen
+    /// shortcut). Safe to call before we're connected or while the socket
+    /// is stale: the request is held until the server confirms it, and a
+    /// reconnect or resync in the meantime opens it.
+    func openRequestedSession(_ sessionId: String) async {
+        ActivityLog.shared.add("open_requested_session", context: [
+            "session_id": sessionId,
+            "connected": connected,
+            "active_session_id": activeSessionId as Any,
+        ])
+        requestedSessionId = sessionId
+        if connected {
             await resumeSession(sessionId)
         }
     }
@@ -724,6 +761,7 @@ final class RelayViewModel {
         do {
             try await apiClient.delete(path: "/v1/sessions/\(sessionId)")
             sessions.removeAll { $0.sessionId == sessionId }
+            starredSessions.removeAll { $0.sessionId == sessionId }
             if activeSessionId == sessionId {
                 activeSessionId = nil
                 activeAgentName = nil
@@ -754,9 +792,9 @@ final class RelayViewModel {
         _ sessionId: String, projectId: String?,
     ) async throws {
         let updated = try await apiClient.setSessionProject(sessionId, projectId: projectId)
-        if let idx = sessions.firstIndex(where: { $0.sessionId == sessionId }) {
-            sessions[idx].projectId = updated.projectId
-            sessions[idx].projectServerId = updated.projectServerId
+        updateSession(sessionId) {
+            $0.projectId = updated.projectId
+            $0.projectServerId = updated.projectServerId
         }
         // Update filter dropdown facets — the reassignment may have
         // just made a project unused or newly-used.
@@ -848,6 +886,120 @@ final class RelayViewModel {
         } catch {
             print("[Relay] Failed to fetch sessions: \(error)")
         }
+    }
+
+    // MARK: - Starred sessions
+
+    /// Apply a change to a session in both the recent and starred lists.
+    func updateSession(_ sessionId: String, _ change: (inout Session) -> Void) {
+        if let idx = sessions.firstIndex(where: { $0.sessionId == sessionId }) {
+            change(&sessions[idx])
+        }
+        if let idx = starredSessions.firstIndex(where: { $0.sessionId == sessionId }) {
+            change(&starredSessions[idx])
+        }
+    }
+
+    private var starredFetchSeq = 0
+
+    func fetchStarredSessions() async {
+        starredFetchSeq += 1
+        let seq = starredFetchSeq
+        do {
+            let fetched: [Session] = try await apiClient.request(
+                "GET", path: "/v1/sessions?starred=true",
+            )
+            guard seq == starredFetchSeq else { return }
+            starredSessions = fetched
+            QuickActions.update(starred: fetched)
+        } catch {
+            print("[Relay] Failed to fetch starred sessions: \(error)")
+        }
+    }
+
+    func isStarred(_ sessionId: String) -> Bool {
+        starredSessions.contains { $0.sessionId == sessionId }
+            || sessions.first { $0.sessionId == sessionId }?.starred == true
+    }
+
+    /// Star (added at the end of the list) or unstar a session. Updates
+    /// local state right away; the server's answer settles the order.
+    func setStarred(_ sessionId: String, _ starred: Bool) async {
+        updateSession(sessionId) { $0.starred = starred }
+        if starred {
+            if !starredSessions.contains(where: { $0.sessionId == sessionId }),
+               var session = sessions.first(where: { $0.sessionId == sessionId })
+            {
+                session.starred = true
+                session.match = nil
+                starredSessions.append(session)
+            }
+        } else {
+            starredSessions.removeAll { $0.sessionId == sessionId }
+        }
+        struct Body: Encodable { let starred: Bool }
+        do {
+            let result: StarredSessionsPayload = try await apiClient.request(
+                "PUT", path: "/v1/sessions/\(sessionId)/star", body: Body(starred: starred),
+            )
+            applyStarredOrder(result.sessionIds)
+        } catch {
+            print("[Relay] Failed to set star: \(error)")
+            await fetchStarredSessions()
+        }
+    }
+
+    func toggleStarred(_ sessionId: String) {
+        let starred = isStarred(sessionId)
+        Task { await setStarred(sessionId, !starred) }
+    }
+
+    /// Drag-to-reorder in the Starred list.
+    func moveStarred(fromOffsets source: IndexSet, toOffset destination: Int) {
+        starredSessions.move(fromOffsets: source, toOffset: destination)
+        let ids = starredSessions.map(\.sessionId)
+        struct Body: Encodable { let session_ids: [String] }
+        Task {
+            do {
+                let result: StarredSessionsPayload = try await apiClient.request(
+                    "PUT", path: "/v1/sessions/starred", body: Body(session_ids: ids),
+                )
+                applyStarredOrder(result.sessionIds)
+            } catch {
+                print("[Relay] Failed to reorder starred sessions: \(error)")
+                await fetchStarredSessions()
+            }
+        }
+    }
+
+    /// Drag-and-drop reorder (iPad sidebar): dropping `sessionId` onto
+    /// `targetId` puts it in the target's place.
+    func moveStarred(_ sessionId: String, onto targetId: String) {
+        guard let from = starredSessions.firstIndex(where: { $0.sessionId == sessionId }),
+              let to = starredSessions.firstIndex(where: { $0.sessionId == targetId })
+        else { return }
+        moveStarred(fromOffsets: IndexSet(integer: from), toOffset: from < to ? to + 1 : to)
+    }
+
+    /// Bring local state in line with the server's starred order: reorder
+    /// in place when we already have every session, otherwise refetch.
+    func applyStarredOrder(_ ids: [String]) {
+        let idSet = Set(ids)
+        for i in sessions.indices {
+            sessions[i].starred = idSet.contains(sessions[i].sessionId)
+        }
+        let byId = Dictionary(
+            starredSessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { a, _ in a },
+        )
+        let reordered = ids.compactMap { byId[$0] }
+        if reordered.count == ids.count {
+            if reordered.map(\.sessionId) != starredSessions.map(\.sessionId) {
+                starredSessions = reordered
+            }
+        } else {
+            Task { await fetchStarredSessions() }
+        }
+        QuickActions.update(starred: starredSessions)
     }
 
     /// Fetch distinct labels + project_ids across the user's full
@@ -1153,6 +1305,7 @@ final class RelayViewModel {
             }
 
         case .sessionEntered(let payload):
+            if payload.sessionId == requestedSessionId { requestedSessionId = nil }
             ActivityLog.shared.add("session_entered", context: [
                 "session_id": payload.sessionId,
                 "agent_name": payload.agentName,
@@ -1213,6 +1366,9 @@ final class RelayViewModel {
             }
 
         case .sessionLeft(let payload):
+            // A resume that failed (session gone) also ends here; don't
+            // keep retrying it on every reconnect.
+            if payload.reason == "session_not_found_on_resume" { requestedSessionId = nil }
             audio.stopAudio()
             let oldSessionId = activeSessionId
             let oldAgentName = activeAgentName
@@ -1274,19 +1430,13 @@ final class RelayViewModel {
             sessionMessages = messages
 
         case .sessionNamed(let payload):
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].name = payload.name
-            }
+            updateSession(payload.sessionId) { $0.name = payload.name }
 
         case .sessionRenamed(let payload):
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].name = payload.name
-            }
+            updateSession(payload.sessionId) { $0.name = payload.name }
 
         case .sessionLabelsUpdated(let payload):
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].labels = payload.labels
-            }
+            updateSession(payload.sessionId) { $0.labels = payload.labels }
             if activeSessionId == payload.sessionId {
                 activeSessionLabels = payload.labels
             }
@@ -1294,9 +1444,7 @@ final class RelayViewModel {
             Task { await fetchSessionFacets() }
 
         case .sessionStatus(let payload):
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].status = payload.status
-            }
+            updateSession(payload.sessionId) { $0.status = payload.status }
             // A reply that finished in the background for the session we're
             // showing ("paused", or "active" when we'd re-entered it). Resume
             // to pull fresh history and clear the thinking indicator; for the
@@ -1305,14 +1453,16 @@ final class RelayViewModel {
                 Task { await resumeSession(payload.sessionId) }
             }
 
+        case .starredSessions(let payload):
+            applyStarredOrder(payload.sessionIds)
+
         case .sessionUnread(let payload):
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].hasUnread = payload.hasUnread
-            }
+            updateSession(payload.sessionId) { $0.hasUnread = payload.hasUnread }
 
         case .sessionDeleted(let payload):
             audio.stopAudio()
             sessions.removeAll { $0.sessionId == payload.sessionId }
+            starredSessions.removeAll { $0.sessionId == payload.sessionId }
             if activeSessionId == payload.sessionId {
                 activeSessionId = nil
                 activeAgentName = nil
@@ -1578,9 +1728,7 @@ final class RelayViewModel {
             // + filter dropdowns refresh. Only append the divider inline
             // if this is the currently-open session — other sessions
             // pick it up via session_history on next resume.
-            if let idx = sessions.firstIndex(where: { $0.sessionId == payload.sessionId }) {
-                sessions[idx].projectId = payload.toProjectId
-            }
+            updateSession(payload.sessionId) { $0.projectId = payload.toProjectId }
             if payload.sessionId == activeSessionId {
                 var meta = MessageMetadata()
                 meta.fromProjectId = payload.fromProjectId

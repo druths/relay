@@ -13,6 +13,7 @@
 		05A2AFAE7D85AE8088E88904 /* RelayActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6D4C97F298DF8083BE24410 /* RelayActivityAttributes.swift */; };
 		096DB3D535286B831C26E059 /* VT323-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = D88BF482E109DC4EFBD553C3 /* VT323-Regular.ttf */; };
 		0AA55ED3AC0FCC95E6C48746 /* RelayTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 656F29C7446FD80FBF283764 /* RelayTheme.swift */; };
+		0CF4D1E0490F8DF1763B0747 /* QuickActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E069453715A85AFB45BAABF3 /* QuickActions.swift */; };
 		0EE57061232DC2E589139D18 /* AuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43D1016F3351DFA80C729268 /* AuthService.swift */; };
 		13F315E63F15AD871379B2C5 /* RelayWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2F86BB5CB1497564A48F5733 /* RelayWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		169573B70C346C140DF559AC /* MessageBubble.swift in Sources */ = {isa = PBXBuildFile; fileRef = EACEBD78D17A8220B9722E73 /* MessageBubble.swift */; };
@@ -195,6 +196,7 @@
 		D5AEC3C080AB67D402F85445 /* live_start_1.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = live_start_1.wav; sourceTree = "<group>"; };
 		D6EFCD7267878AFF4D537DC4 /* SetProjectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetProjectSheet.swift; sourceTree = "<group>"; };
 		D88BF482E109DC4EFBD553C3 /* VT323-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "VT323-Regular.ttf"; sourceTree = "<group>"; };
+		E069453715A85AFB45BAABF3 /* QuickActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActions.swift; sourceTree = "<group>"; };
 		E08028B103E8B8FA6A10EE52 /* UploadStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadStrip.swift; sourceTree = "<group>"; };
 		E1A813E4CF9B34699D51DB5A /* SessionMatchSnippet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMatchSnippet.swift; sourceTree = "<group>"; };
 		E1EE68C63C1E3A212F733304 /* AudioRecorderService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorderService.swift; sourceTree = "<group>"; };
@@ -269,6 +271,7 @@
 				317506BA8E6C5F0E9D038348 /* LocalSttSettings.swift */,
 				7AB9707523AC385AD3004DC1 /* ProgressiveUpload.swift */,
 				1279FA47D6BF5378FDEAB722 /* ProjectsAPI.swift */,
+				E069453715A85AFB45BAABF3 /* QuickActions.swift */,
 				9692A36756E86694D6DCF64F /* SessionsAPI.swift */,
 				912432D794E9D1FE7165651C /* SilentKeepAlive.swift */,
 				7CBE41AF5C080E5DED126546 /* SpeechRecognitionService.swift */,
@@ -598,6 +601,7 @@
 				65B26FD51C35E598416ECC58 /* ProjectsAPI.swift in Sources */,
 				F0BD930A949D257E41813476 /* ProviderDefaultsTabView.swift in Sources */,
 				808B233B89F865DCF46FC3A9 /* ProviderSchemas.swift in Sources */,
+				0CF4D1E0490F8DF1763B0747 /* QuickActions.swift in Sources */,
 				3C261BCD405BCBF02C13013B /* RelayActivityAttributes.swift in Sources */,
 				5537BF2868592255AAF0F670 /* RelayApp.swift in Sources */,
 				A1265EA794B82F430E6CD9B8 /* RelayColors.swift in Sources */,

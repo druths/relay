@@ -38,6 +38,17 @@ export type AgentActivity =
   | { kind: "tool_call"; id: string; name: string; input: unknown; ts: number }
   | { kind: "tool_result"; id: string; output: unknown; error: boolean; ts: number };
 
+/** Apply a change to one session in both the recent and starred lists. */
+function patchSession(
+  s: RelayState,
+  sessionId: string,
+  change: (sess: Session) => Session,
+): Pick<RelayState, "sessions" | "starredSessions"> {
+  const apply = (list: Session[]) =>
+    list.map((x) => (x.session_id === sessionId ? change(x) : x));
+  return { sessions: apply(s.sessions), starredSessions: apply(s.starredSessions) };
+}
+
 export interface RelayState {
   connected: boolean;
   activeSessionId: string | null;
@@ -49,6 +60,9 @@ export interface RelayState {
   sessionMessages: Message[];
   agents: Agent[];
   sessions: Session[];
+  /** Every starred session, in the user's order. Loaded separately from
+   * `sessions` (paged by recency) so old favorites still show up. */
+  starredSessions: Session[];
   /** The last fetch filled its page, so there may be more to load. */
   sessionsHasMore: boolean;
   allLabels: string[];
@@ -102,6 +116,7 @@ export function useRelay() {
     sessionMessages: [],
     agents: [],
     sessions: [],
+    starredSessions: [],
     sessionsHasMore: false,
     allLabels: [],
     sttAvailable: false,
@@ -196,6 +211,90 @@ export function useRelay() {
     return fetchSessions();
   }, [fetchSessions]);
 
+  // ── Starred sessions ──────────────────────────────────────────────
+  const starredFetchSeq = useRef(0);
+  const fetchStarredSessions = useCallback(async () => {
+    const seq = ++starredFetchSeq.current;
+    try {
+      const res = await apiFetch("/v1/sessions?starred=true");
+      const starredSessions: Session[] = await res.json();
+      if (seq !== starredFetchSeq.current) return;
+      setState((s) => ({ ...s, starredSessions }));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Bring local state in line with the server's starred order: reorder
+  // in place when every session is already loaded, otherwise refetch.
+  const applyStarredOrder = useCallback((ids: string[]) => {
+    const idSet = new Set(ids);
+    setState((s) => {
+      const byId = new Map(s.starredSessions.map((x) => [x.session_id, x]));
+      const reordered = ids.map((id) => byId.get(id)).filter((x): x is Session => !!x);
+      const missing = reordered.length !== ids.length;
+      // A session we don't have yet (starred on another device): fetch
+      // the full list. Deferred out of the updater; duplicate calls are
+      // harmless since only the latest fetch lands.
+      if (missing) queueMicrotask(() => { fetchStarredSessions(); });
+      return {
+        ...s,
+        sessions: s.sessions.map((x) => ({ ...x, starred: idSet.has(x.session_id) })),
+        starredSessions: missing ? s.starredSessions : reordered,
+      };
+    });
+  }, [fetchStarredSessions]);
+
+  // Star (added at the end) or unstar. Local state changes right away;
+  // the server's answer settles the order.
+  const setStarred = useCallback(async (sessionId: string, starred: boolean) => {
+    setState((s) => {
+      const next = patchSession(s, sessionId, (x) => ({ ...x, starred }));
+      if (starred) {
+        const sess = s.sessions.find((x) => x.session_id === sessionId);
+        if (sess && !next.starredSessions.some((x) => x.session_id === sessionId)) {
+          next.starredSessions = [...next.starredSessions, { ...sess, starred: true, match: null }];
+        }
+      } else {
+        next.starredSessions = next.starredSessions.filter((x) => x.session_id !== sessionId);
+      }
+      return { ...s, ...next };
+    });
+    try {
+      const res = await apiFetch(`/v1/sessions/${sessionId}/star`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ starred }),
+      });
+      const { session_ids } = await res.json();
+      applyStarredOrder(session_ids);
+    } catch {
+      fetchStarredSessions();
+    }
+  }, [applyStarredOrder, fetchStarredSessions]);
+
+  // Reorder the starred list to `ids` (drag and drop).
+  const reorderStarred = useCallback(async (ids: string[]) => {
+    setState((s) => {
+      const byId = new Map(s.starredSessions.map((x) => [x.session_id, x]));
+      const reordered = ids.map((id) => byId.get(id)).filter((x): x is Session => !!x);
+      return reordered.length === s.starredSessions.length
+        ? { ...s, starredSessions: reordered }
+        : s;
+    });
+    try {
+      const res = await apiFetch("/v1/sessions/starred", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_ids: ids }),
+      });
+      const { session_ids } = await res.json();
+      applyStarredOrder(session_ids);
+    } catch {
+      fetchStarredSessions();
+    }
+  }, [applyStarredOrder, fetchStarredSessions]);
+
   // Fetch distinct labels + project_ids across the user's full session
   // history — powers the sidebar filter dropdowns so values on older
   // sessions (past the 20-most-recent cap) are still selectable.
@@ -258,6 +357,7 @@ export function useRelay() {
       reconnectDelay.current = 1000; // Reset backoff on success
       setState((s) => ({ ...s, connected: true }));
       fetchSessions();
+      fetchStarredSessions();
       fetchLabels();
       fetchSessionFacets();
       refreshAgents();
@@ -493,33 +593,21 @@ export function useRelay() {
         case "session_named":
           setState((s) => ({
             ...s,
-            sessions: s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, name: event.payload.name }
-                : sess
-            ),
+            ...patchSession(s, event.payload.session_id, (sess) => ({ ...sess, name: event.payload.name })),
           }));
           break;
 
         case "session_renamed":
           setState((s) => ({
             ...s,
-            sessions: s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, name: event.payload.name }
-                : sess
-            ),
+            ...patchSession(s, event.payload.session_id, (sess) => ({ ...sess, name: event.payload.name })),
           }));
           break;
 
         case "session_labels_updated":
           setState((s) => ({
             ...s,
-            sessions: s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, labels: event.payload.labels }
-                : sess
-            ),
+            ...patchSession(s, event.payload.session_id, (sess) => ({ ...sess, labels: event.payload.labels })),
             activeSessionLabels:
               s.activeSessionId === event.payload.session_id
                 ? event.payload.labels
@@ -532,22 +620,18 @@ export function useRelay() {
         case "session_status":
           setState((s) => ({
             ...s,
-            sessions: s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, status: event.payload.status }
-                : sess
-            ),
+            ...patchSession(s, event.payload.session_id, (sess) => ({ ...sess, status: event.payload.status })),
           }));
+          break;
+
+        case "starred_sessions":
+          applyStarredOrder(event.payload.session_ids);
           break;
 
         case "session_unread":
           setState((s) => ({
             ...s,
-            sessions: s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, has_unread: event.payload.has_unread }
-                : sess
-            ),
+            ...patchSession(s, event.payload.session_id, (sess) => ({ ...sess, has_unread: event.payload.has_unread })),
           }));
           break;
 
@@ -556,6 +640,9 @@ export function useRelay() {
           setState((s) => ({
             ...s,
             sessions: s.sessions.filter(
+              (sess) => sess.session_id !== event.payload.session_id
+            ),
+            starredSessions: s.starredSessions.filter(
               (sess) => sess.session_id !== event.payload.session_id
             ),
             activeSessionId:
@@ -872,11 +959,9 @@ export function useRelay() {
             // append the divider message to the active session — other
             // sessions will pick it up on their next resume via
             // session_history.
-            const nextSessions = s.sessions.map((sess) =>
-              sess.session_id === event.payload.session_id
-                ? { ...sess, project_id: event.payload.to_project_id }
-                : sess,
-            );
+            const next = patchSession(s, event.payload.session_id, (sess) => ({
+              ...sess, project_id: event.payload.to_project_id,
+            }));
             const isActive = s.activeSessionId === event.payload.session_id;
             const nextMessages = isActive
               ? [...s.sessionMessages, {
@@ -891,7 +976,7 @@ export function useRelay() {
                   },
                 }]
               : s.sessionMessages;
-            return { ...s, sessions: nextSessions, sessionMessages: nextMessages };
+            return { ...s, ...next, sessionMessages: nextMessages };
           });
           fetchSessionFacets();
           break;
@@ -903,7 +988,7 @@ export function useRelay() {
     };
 
     ws.current = socket;
-  }, [fetchSessions]);
+  }, [fetchSessions, fetchStarredSessions, applyStarredOrder]);
 
   // Auto-connect on mount, reconnect on visibility change, cleanup on unmount
   useEffect(() => {
@@ -1096,6 +1181,7 @@ export function useRelay() {
       const next = {
         ...s,
         sessions: s.sessions.filter((sess) => sess.session_id !== sessionId),
+        starredSessions: s.starredSessions.filter((sess) => sess.session_id !== sessionId),
       };
       if (s.activeSessionId === sessionId) {
         next.activeSessionId = null;
@@ -1167,12 +1253,11 @@ export function useRelay() {
     // WS event to reflect the change in the sidebar.
     setState((s) => ({
       ...s,
-      sessions: s.sessions.map((sess) =>
-        sess.session_id === sessionId
-          ? { ...sess, project_id: updated.project_id ?? null,
-                       project_server_id: updated.project_server_id ?? null }
-          : sess,
-      ),
+      ...patchSession(s, sessionId, (sess) => ({
+        ...sess,
+        project_id: updated.project_id ?? null,
+        project_server_id: updated.project_server_id ?? null,
+      })),
     }));
     // The project the session used to be bound to may have just lost
     // its last session; the new one may just have gained its first.
@@ -1438,6 +1523,8 @@ export function useRelay() {
     refreshProjects,
     fetchSessions,
     loadMoreSessions,
+    setStarred,
+    reorderStarred,
     fetchLabels,
     appendUserAttachment,
     stopAudio,

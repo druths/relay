@@ -896,3 +896,12 @@ body {
   border-radius: 2px;
   padding: 0 1px;
 }
+
+/* Starred sessions: a filled star, and the drop line shown while
+   dragging a starred row onto another to reorder. */
+.session-star-on {
+  color: var(--primary-light);
+}
+.session-drop-target {
+  box-shadow: 0 -2px 0 0 var(--primary-light);
+}

@@ -46,6 +46,7 @@ export interface Session {
   summary: string | null;
   labels: string[];
   has_unread: boolean;
+  starred?: boolean;
   /** External-system session ids, keyed by provider. e.g. `ark` → the ark
    * server-side session id used by `post_to_session` and cron entries. */
   provider_state?: Record<string, string>;
@@ -379,6 +380,14 @@ export interface WsSessionStatus {
   };
 }
 
+/** The user's starred session IDs, in their order. */
+export interface WsStarredSessions {
+  type: "starred_sessions";
+  payload: {
+    session_ids: string[];
+  };
+}
+
 export interface WsSessionUnread {
   type: "session_unread";
   payload: {
@@ -581,6 +590,7 @@ export type WsEvent =
   | WsSessionDeleted
   | WsSessionStatus
   | WsSessionUnread
+  | WsStarredSessions
   | WsAgentFile
   | WsProjectFileChanged
   | WsWorkspaceFileChanged

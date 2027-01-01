@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.redis import cache_session_context, get_cached_context, invalidate_session_cache
@@ -87,6 +87,89 @@ async def mark_session_read(db: AsyncSession, session_id: uuid.UUID) -> None:
     if session and session.has_unread:
         session.has_unread = False
         await db.commit()
+
+
+async def starred_session_ids(db: AsyncSession, user_id: str) -> list[str]:
+    """The user's starred sessions, in their order."""
+    result = await db.execute(
+        select(Session.session_id)
+        .where(
+            Session.user_id == user_id,
+            Session.deleted_at.is_(None),
+            Session.star_position.is_not(None),
+        )
+        .order_by(Session.star_position.asc(), Session.last_active.desc())
+    )
+    return [str(sid) for sid in result.scalars().all()]
+
+
+async def set_session_starred(
+    db: AsyncSession, user_id: str, session_id: uuid.UUID, starred: bool,
+) -> list[str] | None:
+    """Star (appended to the end of the list) or unstar a session.
+    Returns the new starred order, or None if the session doesn't exist."""
+    session = await get_session(db, session_id)
+    if session is None or session.deleted_at is not None or session.user_id != user_id:
+        return None
+    position = session.star_position
+    if starred and position is None:
+        top = await db.execute(
+            select(func.max(Session.star_position)).where(
+                Session.user_id == user_id, Session.deleted_at.is_(None),
+            )
+        )
+        current_max = top.scalar_one_or_none()
+        position = 0 if current_max is None else current_max + 1
+    elif not starred:
+        position = None
+    await _write_star_positions(db, {session.session_id: position})
+    return await starred_session_ids(db, user_id)
+
+
+async def _write_star_positions(
+    db: AsyncSession, positions: dict[uuid.UUID, int | None],
+) -> None:
+    """Write star positions without touching `last_active` (the ORM's
+    onupdate would otherwise bump it, reshuffling the Recent list)."""
+    for sid, pos in positions.items():
+        await db.execute(
+            update(Session)
+            .where(Session.session_id == sid)
+            .values(star_position=pos, last_active=Session.last_active)
+            .execution_options(synchronize_session=False)
+        )
+    await db.commit()
+
+
+async def reorder_starred_sessions(
+    db: AsyncSession, user_id: str, session_ids: list[str],
+) -> list[str]:
+    """Put the user's starred sessions in the given order. IDs that aren't
+    starred are ignored; starred sessions missing from the list keep their
+    relative order after the listed ones (so a client with a stale list
+    can't drop a star)."""
+    result = await db.execute(
+        select(Session)
+        .where(
+            Session.user_id == user_id,
+            Session.deleted_at.is_(None),
+            Session.star_position.is_not(None),
+        )
+        .order_by(Session.star_position.asc(), Session.last_active.desc())
+    )
+    rows = list(result.scalars().all())
+    by_id = {str(s.session_id): s for s in rows}
+    ordered = []
+    for sid in session_ids:
+        s = by_id.pop(sid, None)
+        if s is not None:
+            ordered.append(s)
+    ordered.extend(s for s in rows if str(s.session_id) in by_id)
+    ids = [s.session_id for s in ordered]
+    await _write_star_positions(
+        db, {sid: i for i, sid in enumerate(ids)},
+    )
+    return [str(sid) for sid in ids]
 
 
 async def rename_session(
@@ -214,6 +297,7 @@ async def list_sessions(
     search: str | None = None,
     limit: int | None = None,
     offset: int = 0,
+    starred: bool = False,
 ) -> list[dict]:
     """Return sessions with agent names and labels for display.
 
@@ -223,18 +307,23 @@ async def list_sessions(
     page through either; the default page is 20 for the plain list, 50
     for a search, and 500 for a label/project filter (older clients load
     filtered lists in one go).
+
+    With `starred`, only starred sessions come back, in the user's own
+    order (or in relevance order when searching), up to 500 by default.
     """
     if limit is None:
-        limit = 50 if search else 500 if (label_filter or project_filter) else 20
+        limit = 500 if starred else 50 if search else 500 if (label_filter or project_filter) else 20
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
 
     matches: dict[uuid.UUID, dict | None] | None = None
     if search and search.strip():
         from app.services.session_search import search_sessions
+        # Starred searches rank everything, then keep the starred hits.
         ranked = await search_sessions(
             db, user_id, search, label_filter=label_filter,
-            project_filter=project_filter, limit=limit, offset=offset,
+            project_filter=project_filter,
+            limit=500 if starred else limit, offset=0 if starred else offset,
         )
         if not ranked:
             return []
@@ -244,6 +333,8 @@ async def list_sessions(
             .join(Agent, Session.agent_id == Agent.agent_id)
             .where(Session.session_id.in_(list(matches)))
         )
+        if starred:
+            query = query.where(Session.star_position.is_not(None))
     else:
         query = (
             select(Session, Agent.name)
@@ -259,13 +350,21 @@ async def list_sessions(
             )
         if project_filter:
             query = query.where(Session.project_id == project_filter)
-        query = query.order_by(Session.last_active.desc()).limit(limit).offset(offset)
+        if starred:
+            query = query.where(Session.star_position.is_not(None)).order_by(
+                Session.star_position.asc(), Session.last_active.desc(),
+            )
+        else:
+            query = query.order_by(Session.last_active.desc())
+        query = query.limit(limit).offset(offset)
 
     rows = (await db.execute(query)).all()
     if matches is not None:
         # Keep the search's relevance order.
         order = {sid: i for i, sid in enumerate(matches)}
         rows.sort(key=lambda row: order[row[0].session_id])
+        if starred:
+            rows = rows[offset:offset + limit]
 
     sessions = []
     for s, agent_name in rows:
@@ -287,6 +386,7 @@ async def list_sessions(
             "summary": s.summary,
             "labels": labels,
             "has_unread": s.has_unread,
+            "starred": s.star_position is not None,
             "provider_state": provider_state,
             "project_id": s.project_id,
             "project_server_id": s.project_server_id,

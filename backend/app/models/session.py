@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -32,6 +32,8 @@ class Session(Base):
     name: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     has_unread: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Position in the user's starred list (ascending). NULL = not starred.
+    star_position: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     # Optional binding to an ark project. Mirrors ark's per-session
     # `project_id` so Relay can render the project chip, group in the sidebar,

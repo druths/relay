@@ -3,6 +3,7 @@ import AVFoundation
 
 @main
 struct RelayApp: App {
+    @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var appDelegate
     @State private var themeManager = ThemeManager()
 
     init() {

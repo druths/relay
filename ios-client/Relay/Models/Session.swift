@@ -11,6 +11,7 @@ struct Session: Codable, Identifiable, Equatable {
     var summary: String?
     var labels: [String]
     var hasUnread: Bool
+    var starred: Bool
     /// External-system session ids keyed by provider name. For ark this is
     /// the server-side session id used by `post_to_session` and cron entries.
     var providerState: [String: String]
@@ -35,6 +36,7 @@ struct Session: Codable, Identifiable, Equatable {
         case summary
         case labels
         case hasUnread = "has_unread"
+        case starred
         case providerState = "provider_state"
         case projectId = "project_id"
         case projectServerId = "project_server_id"
@@ -53,6 +55,7 @@ struct Session: Codable, Identifiable, Equatable {
         summary = try container.decodeIfPresent(String.self, forKey: .summary)
         labels = try container.decodeIfPresent([String].self, forKey: .labels) ?? []
         hasUnread = try container.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
+        starred = try container.decodeIfPresent(Bool.self, forKey: .starred) ?? false
         providerState = try container.decodeIfPresent([String: String].self, forKey: .providerState) ?? [:]
         projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
         projectServerId = try container.decodeIfPresent(String.self, forKey: .projectServerId)

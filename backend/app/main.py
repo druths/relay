@@ -103,6 +103,13 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS has_unread BOOLEAN NOT NULL DEFAULT FALSE"
         ))
         await conn.execute(text(
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS star_position INTEGER"
+        ))
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_sessions_starred ON sessions (user_id, star_position) "
+            "WHERE star_position IS NOT NULL AND deleted_at IS NULL"
+        ))
+        await conn.execute(text(
             "ALTER TABLE agents ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ"
         ))
         await conn.execute(text(
